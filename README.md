@@ -33,6 +33,7 @@ To run from source instead, see [Setup](#setup); to build the app yourself, [mac
 - Three engines, all on CPU with int8: [faster-whisper](https://github.com/SYSTRAN/faster-whisper) `large-v3-turbo` (default, any language, takes term hints), [GigaAM v3](https://github.com/salute-developers/GigaAM) (Russian, ~20× faster than Whisper) and [Parakeet TDT v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (mixed Russian/English) -- see [ASR engines](#asr-engines). Whisper uses an NVIDIA GPU when there is one.
 - [Silero VAD](https://github.com/snakers4/silero-vad): only speech is recognized; Russian/English auto-detection; `[HH:MM:SS]` timestamps taken from the audio, so they stay right even when recognition lags behind.
 - Term hints from the project notes (`--vocab-file`) and "heard → meant" corrections.
+- **Several engines at once** (Engine → *Also*, `--extra-engines gigaam,parakeet`): the others' lines go to `transcripts/alt/`, and Beautify compares them with the main transcript and keeps the better wording. Slower and needs more memory.
 - Optional speaker diarization ([SpeechBrain](https://github.com/speechbrain/speechbrain) ECAPA-TDNN), re-computable later without re-recording.
 
 **Sources.**
@@ -48,9 +49,16 @@ To run from source instead, see [Setup](#setup); to build the app yourself, [mac
 - Hide lines, screenshots and frames (one by one or "this and the similar ones"); **Pick** keeps the N frames that were talked about most.
 - **Describe**: a vision LLM describes a screenshot or frame; descriptions and OCR are condensed into screen notes for Beautify.
 
+**Projects and knowledge.**
+- A **project** is a folder anywhere on disk (one per client, say); its **transcripts** go to `<folder>/ushi/transcripts/`. The default project is the data folder itself (`projects/`). Projects page (`/projects`): add, rename, remove from the list.
+- **Project knowledge** (`<folder>/ushi/knowledge/`, default: `ushi/knowledge/`): every Beautify in the project reads all of it. **Extract facts** writes one fact sheet per transcript (only new or changed ones; the prompt is editable per project); the files can be edited or deleted. Notes → **Send to project knowledge** adds corrections (e.g. "hybrids" → "Hybris") to the project's notes, and every new transcript starts with a copy of them (`python knowledge.py <project id>` from the console).
+- **Import existing meetings**: a Teams/Zoom `.vtt`, `.srt` or Teams `.docx`/`.txt` becomes a transcript with its speakers and times (Projects page → *Import transcripts…*, Batch, or `python imports.py <files> --folder <id>`), ready to beautify.
+- **Summary** and **Facts** of a session (Beautify menu → *Generate only summary* / *Extract facts*; their own tabs): facts are who said what, when and in what context -- `[F01]` entries with speaker, timestamp, context, statement, quote and `#type/` / `#topic/` tags, filterable by person and tag; they also go to the project knowledge. All prompts (Beautify, Facts, Summary) are editable.
+- Batch can put its transcripts into any project (`--folder` on the command line) and extract facts after Beautify.
+
 **Web UI and documents.**
 - Live transcript, screenshots and frames panels, Start/Stop/Cut, auto-stop that can be moved while recording; English or Russian UI.
-- **Beautify**: a full annotated HTML transcript -- real speaker names, SUMMARY callouts (NEW / CONFIRMS / UPDATES in update runs), screenshots inline. Versions with logs and prompts; prompts editable per project; long transcripts processed in parts; a self-contained export with embedded images.
+- **Beautify**: a full annotated HTML transcript -- a summary at the top (agreed, discussed, new and important, who said what, next steps), real speaker names, SUMMARY callouts (NEW / CONFIRMS / UPDATES in update runs), screenshots inline. Versions with logs and prompts; prompts editable per project; long transcripts processed in parts; a self-contained export with embedded images.
 - **Ask**: chat about the recording while it is still running.
 - **Notes** per project (who's who, terms, corrections, "who said it"), and an **external transcript** (Teams `.vtt`/`.docx`/`.txt`/`.srt`, YouTube subtitles) merged in: names from it, terms and times from ushi.
 - Everything also works from the console (`main.py`, `beautify.py`, `batch.py`, `process_transcript.py`).

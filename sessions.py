@@ -3,6 +3,13 @@
 A *session* is one recording: projects/<project>/transcripts/transcript_<sid>.txt
 (sid = YYYYMMDD_HHMMSS). Web-UI artefacts for a session (beautified versions,
 chat history, events) live in projects/<project>/sessions/<sid>/.
+
+Naming: what the UI calls a *transcript* is a `project` here (a folder of sessions, as it
+always was). What the UI calls a *project* is a *project folder* ("folder" here): any folder
+on disk, one per client say, holding transcripts in <folder>/ushi/transcripts/<project>/ and
+what is known across them in <folder>/ushi/knowledge/. The default folder is the data folder
+itself: its transcripts stay in projects/, its knowledge is in ushi/knowledge/. Transcript
+names are unique across all folders, so a transcript is still found by its name alone.
 """
 
 import hashlib
@@ -24,6 +31,8 @@ WEBUI_DIR = DATA_ROOT / ".webui"
 LINE_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s?(.*)$")
 SPEAKER_RE = re.compile(r"^\[Speaker (\d+)\]\s?(.*)$", re.S)
 CHANNEL_RE = re.compile(r"^\[(Me|Them)\]\s?(.*)$", re.S)   # app+mic recordings: mic / the app
+# Imported transcripts (Teams .vtt, ...): "[HH:MM:SS] [Jane Doe] text" - a real name, no colon in it
+NAMED_RE = re.compile(r"^\[([^\[\]:]{1,80})\]\s(.*)$", re.S)
 SHOT_RE = re.compile(r"^\[screenshot: (.+)\]$")
 SEL_RE = re.compile(r"^\[selection: (.*)\]$", re.S)
 SHOT_NAME_RE = re.compile(r"(?:screenshot|frame)_(\d{8})_(\d{6})")
@@ -51,6 +60,8 @@ DEFAULT_SETTINGS = {
     "recorder_python": "",            # empty = same interpreter as server.py
     "device": "auto",                 # Whisper / speaker model: auto (cuda when available) | cpu | cuda
     "last_project": "",
+    "last_folder": "default",         # project folder chosen in the main window
+    "extra_engines": "",              # ASR engines run alongside `engine` (comma list), for Beautify to compare
     "batch_parallel": 3,              # batch queue: YouTube downloads at once
     "vision_provider": "",            # Describe (image_notes.py): openai | gemini | anthropic | openrouter; empty = auto
     "vision_model": "",               # empty = the provider's default vision model
@@ -137,8 +148,172 @@ def safe_name(name: str) -> str:
     return name
 
 
+# ── Project folders ─────────────────────────────────────────────────────────
+
+DEFAULT_FOLDER = "default"
+FOLDERS_FILE = WEBUI_DIR / "folders.json"
+_folders_cache: dict = {"mtime": None, "folders": []}
+
+
+def load_folders() -> list[dict]:
+    """The default folder first, then the ones added in the UI: {id, name, path, default}."""
+    try:
+        mtime = FOLDERS_FILE.stat().st_mtime
+    except OSError:
+        mtime = None
+    if mtime != _folders_cache["mtime"] or not _folders_cache["folders"]:
+        data = _read_json(FOLDERS_FILE, {"default_name": "", "folders": []})
+        out = [{"id": DEFAULT_FOLDER, "name": data.get("default_name") or "Default", "path": str(DATA_ROOT),
+                "default": True}]
+        for f in data.get("folders") or []:
+            if f.get("id") and f.get("path") and f["id"] != DEFAULT_FOLDER:
+                out.append({"id": f["id"], "name": f.get("name") or f["id"], "path": f["path"], "default": False})
+        _folders_cache.update(mtime=mtime, folders=out)
+    return [dict(f) for f in _folders_cache["folders"]]
+
+
+def _save_folders(folders: list[dict]):
+    default = next(f for f in folders if f["default"])
+    _write_json(FOLDERS_FILE, {"default_name": default["name"] if default["name"] != "Default" else "",
+                               "folders": [{k: f[k] for k in ("id", "name", "path")} for f in folders if not f["default"]]})
+    _folders_cache["mtime"] = None
+
+
+def get_folder(folder_id: str | None) -> dict:
+    fid = folder_id or DEFAULT_FOLDER
+    for f in load_folders():
+        if f["id"] == fid:
+            return f
+    raise ValueError(f"No such project: {fid}")
+
+
+def transcripts_root(folder: dict) -> Path:
+    """Where a folder's transcripts (the code's projects) live."""
+    return PROJECTS_DIR if folder["default"] else Path(folder["path"]) / "ushi" / "transcripts"
+
+
+def ushi_dir(folder: dict) -> Path:
+    return DATA_ROOT / "ushi" if folder["default"] else Path(folder["path"]) / "ushi"
+
+
+def knowledge_dir(folder: dict) -> Path:
+    return ushi_dir(folder) / "knowledge"
+
+
+def folder_notes_path(folder: dict) -> Path:
+    """The project's own notes (corrections, who's who for all its transcripts). They live in
+    the knowledge folder, so every Beautify in the project reads them."""
+    return knowledge_dir(folder) / "notes.md"
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "project"
+
+
+def add_folder(name: str, path: str) -> dict:
+    """Register a project folder (created if missing). Its transcripts go to <path>/ushi/transcripts/."""
+    name = " ".join((name or "").split())
+    if not name:
+        raise ValueError("Give the project a name")
+    raw = (path or "").strip()
+    if not raw:
+        raise ValueError("Choose the project's folder")
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        raise ValueError("The folder must be an absolute path")
+    p = p.resolve()
+    if p.exists() and not p.is_dir():
+        raise ValueError(f"Not a folder: {p}")
+    folders = load_folders()
+    for f in folders:
+        other = Path(f["path"]).resolve()
+        if f["default"]:
+            if p == other or p.is_relative_to(PROJECTS_DIR.resolve()):
+                raise ValueError("That is the default project's folder")
+        elif p == other or p.is_relative_to(other) or other.is_relative_to(p):
+            raise ValueError(f"The project “{f['name']}” already uses {other}")
+        if f["name"].lower() == name.lower():
+            raise ValueError(f"A project named “{name}” already exists")
+    ids = {f["id"] for f in folders}
+    fid, n = _slug(name), 2
+    while fid in ids or fid == DEFAULT_FOLDER:
+        fid, n = f"{_slug(name)}-{n}", n + 1
+    folder = {"id": fid, "name": name, "path": str(p), "default": False}
+    transcripts_root(folder).mkdir(parents=True, exist_ok=True)
+    knowledge_dir(folder).mkdir(parents=True, exist_ok=True)
+    _save_folders(folders + [folder])
+    return folder
+
+
+def update_folder(folder_id: str, name: str) -> dict:
+    name = " ".join((name or "").split())
+    if not name:
+        raise ValueError("Give the project a name")
+    folders = load_folders()
+    target = next((f for f in folders if f["id"] == folder_id), None)
+    if not target:
+        raise ValueError(f"No such project: {folder_id}")
+    if any(f["name"].lower() == name.lower() and f["id"] != folder_id for f in folders):
+        raise ValueError(f"A project named “{name}” already exists")
+    target["name"] = name
+    _save_folders(folders)
+    return target
+
+
+def remove_folder(folder_id: str) -> dict:
+    """Forget a project folder; nothing on disk is touched (add it again to get it back)."""
+    if folder_id == DEFAULT_FOLDER:
+        raise ValueError("The default project can't be removed")
+    folders = load_folders()
+    target = next((f for f in folders if f["id"] == folder_id), None)
+    if not target:
+        raise ValueError(f"No such project: {folder_id}")
+    _save_folders([f for f in folders if f["id"] != folder_id])
+    if load_settings().get("last_folder") == folder_id:
+        save_settings({"last_folder": DEFAULT_FOLDER})
+    return target
+
+
+def folder_of(project: str) -> dict:
+    """The project folder a transcript lives in (the first one that has it); the default
+    folder for a name that doesn't exist yet."""
+    name = safe_name(project)
+    folders = load_folders()
+    for f in folders:
+        if (transcripts_root(f) / name).is_dir():
+            return f
+    return folders[0]
+
+
 def project_dir(project: str) -> Path:
-    return PROJECTS_DIR / safe_name(project)
+    return transcripts_root(folder_of(project)) / safe_name(project)
+
+
+def create_project(project: str, folder_id: str | None = None) -> Path:
+    """A new transcript in a project folder. Its notes start as a copy of the project's notes."""
+    name = safe_name(project)
+    folder = get_folder(folder_id)
+    for f in load_folders():
+        if (transcripts_root(f) / name).is_dir():
+            if f["id"] == folder["id"]:
+                return transcripts_root(f) / name
+            raise ValueError(f"A transcript named “{name}” already exists in the project “{f['name']}”")
+    pdir = transcripts_root(folder) / name
+    for sub in ("transcripts", "screenshots", "docs"):
+        (pdir / sub).mkdir(parents=True, exist_ok=True)
+    shared = folder_notes_path(folder)
+    if shared.is_file() and shared.read_text(encoding="utf-8").strip():
+        (pdir / "notes.md").write_text(shared.read_text(encoding="utf-8"), encoding="utf-8")
+    return pdir
+
+
+def ensure_project(project: str, folder_id: str | None = None) -> Path:
+    """The transcript's folder: an existing one wherever it is, else a new one in folder_id."""
+    name = safe_name(project)
+    for f in load_folders():
+        if (transcripts_root(f) / name).is_dir():
+            return transcripts_root(f) / name
+    return create_project(name, folder_id)
 
 
 def load_project_settings(project: str) -> dict:
@@ -228,17 +403,24 @@ def parse_corrections(text: str) -> list[tuple[str, str]]:
 
 # ── Projects & sessions ─────────────────────────────────────────────────────
 
-def list_projects() -> list[dict]:
+def list_projects(folder_id: str | None = None) -> list[dict]:
+    """Transcripts (the code's projects) of one project folder, or of all of them."""
     out = []
-    if not PROJECTS_DIR.exists():
-        return out
-    for d in PROJECTS_DIR.iterdir():
-        if not d.is_dir() or d.name.startswith("."):
+    seen = set()
+    for f in load_folders():
+        root = transcripts_root(f)
+        if not root.exists():
             continue
-        transcripts = [f for f in (d / "transcripts").glob("transcript_*.txt")
-                       if not f.name.endswith(".raw.txt")] if (d / "transcripts").exists() else []
-        mtime = max([f.stat().st_mtime for f in transcripts] + [d.stat().st_mtime])
-        out.append({"name": d.name, "sessions": len(transcripts), "mtime": mtime})
+        for d in root.iterdir():
+            if not d.is_dir() or d.name.startswith(".") or d.name in seen:
+                continue
+            seen.add(d.name)      # a name in two folders: the first one wins (see folder_of)
+            if folder_id and f["id"] != folder_id:
+                continue
+            transcripts = [x for x in (d / "transcripts").glob("transcript_*.txt")
+                           if not x.name.endswith(".raw.txt")] if (d / "transcripts").exists() else []
+            mtime = max([x.stat().st_mtime for x in transcripts] + [d.stat().st_mtime])
+            out.append({"name": d.name, "sessions": len(transcripts), "mtime": mtime, "folder": f["id"]})
     out.sort(key=lambda p: -p["mtime"])
     return out
 
@@ -286,7 +468,7 @@ def project_overview(project: str) -> dict:
     latest = max((v | {"sid": s["sid"]} for s in sessions for v in s["versions"]),
                  key=lambda v: (v["created"], v["sid"]), default=None)
     dates = sorted(s["date"] for s in sessions if s["date"])
-    return {"name": project, "url": file_url(pdir), "sessions": sessions,
+    return {"name": project, "url": file_url(pdir), "sessions": sessions, "folder": folder_of(project)["id"],
             "title": latest["title"] if latest else "", "title_url": latest["url"] if latest else None,
             "first": dates[0] if dates else "", "last": dates[-1] if dates else "",
             "mtime": pdir.stat().st_mtime if pdir.exists() else 0}
@@ -299,13 +481,14 @@ def rename_project(old: str, new: str) -> str:
     """Rename a project folder. Transcripts, manifests and frame lists keep absolute paths of
     screenshots and frames, so those are rewritten to the new folder too."""
     old, new = safe_name(old), safe_name(new)
-    src, dst = project_dir(old), project_dir(new)
+    src = project_dir(old)
+    dst = src.parent / new
     if not src.is_dir():
         raise ValueError("No such project")
     if new == old:
         return new
-    if dst.exists() and new.lower() != old.lower():    # a case-only rename is the same folder on macOS
-        raise ValueError(f"A project named “{new}” already exists")
+    if new.lower() != old.lower() and any((transcripts_root(f) / new).exists() for f in load_folders()):
+        raise ValueError(f"A transcript named “{new}” already exists")    # a case-only rename is the same folder on macOS
     tmp = src.with_name(f".rename-{old}-{int(time.time())}")
     src.rename(tmp)    # via a temporary name, so a case-only rename works on case-insensitive disks
     try:
@@ -420,6 +603,10 @@ def parse_transcript(text: str) -> list[dict]:
         elif cm:
             entry["speaker"] = cm.group(1)
             entry["text"] = cm.group(2)
+        elif NAMED_RE.match(body) and not body.startswith(("[screenshot: ", "[selection: ")):
+            nm = NAMED_RE.match(body)
+            entry["speaker"] = nm.group(1).strip()
+            entry["text"] = nm.group(2)
         elif SHOT_RE.match(body):
             entry["kind"] = "screenshot"
             entry["path"] = SHOT_RE.match(body).group(1)
@@ -451,11 +638,40 @@ def shot_time(path: str) -> str:
 
 
 def file_url(path: str | Path) -> str | None:
+    """/files/<transcript>/<path inside it> (server.py finds the transcript's folder by name)."""
+    p = Path(path).resolve()
+    for f in load_folders():
+        try:
+            rel = p.relative_to(transcripts_root(f).resolve())
+        except ValueError:
+            continue
+        return "/files/" + rel.as_posix()
+    return None
+
+
+def files_path(url_path: str) -> Path | None:
+    """The file behind a /files/ URL path (without the /files/ prefix); None outside any transcript."""
+    parts = [x for x in url_path.split("/") if x]
+    if not parts:
+        return None
     try:
-        rel = Path(path).resolve().relative_to(PROJECTS_DIR.resolve())
+        pdir = project_dir(parts[0]).resolve()
     except ValueError:
         return None
-    return "/files/" + rel.as_posix()
+    p = pdir.joinpath(*parts[1:]).resolve()
+    return p if p == pdir or p.is_relative_to(pdir) else None
+
+
+# ── Alternative recognitions (main.py --extra-engines) ──────────────────────
+
+def alt_dir(project: str) -> Path:
+    return project_dir(project) / "transcripts" / "alt"
+
+
+def alt_transcripts(project: str, sid: str) -> list[Path]:
+    """Other engines' transcripts of the same session: transcripts/alt/<sid>.<engine>.txt."""
+    d = alt_dir(project)
+    return sorted(p for p in d.glob(f"{safe_name(sid)}.*.txt") if p.stat().st_size) if d.is_dir() else []
 
 
 def screenshot_info(path: str, manifest: dict | None = None) -> dict:

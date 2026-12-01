@@ -40,6 +40,8 @@ import downloads
 import llm_api
 import external
 import image_notes
+import imports
+import knowledge
 import native_helpers
 import select_frames as SF
 import sessions as S
@@ -108,6 +110,13 @@ def recorder_python(settings: dict) -> str:
     return os.environ.get("VOICE_REC_RECORDER_PYTHON") or settings.get("recorder_python") or sys.executable
 
 
+def extra_engines(value, engine: str, lang: str) -> list[str]:
+    """Engines to run alongside the main one (a comma list or a list), the valid ones only."""
+    names = value if isinstance(value, list) else str(value or "").split(",")
+    return [n for n in dict.fromkeys(str(x).strip() for x in names)
+            if n in ENGINES and n != engine and not (n == "gigaam" and lang == "en")]
+
+
 # The models loaded faster than this: start capturing without asking (see --wait-go)
 READY_AUTO_GO_SEC = 4.0
 
@@ -124,6 +133,7 @@ class Recorder:
         self.listening_at = 0.0
         self.lang = ""
         self.engine = ""
+        self.extra_engines: list[str] = []
         self.diarization = False
         self.error = ""
         self.download_error = ""   # a model that could not be downloaded (shown instead of the exit code)
@@ -139,6 +149,7 @@ class Recorder:
         self.source_progress: dict | None = None    # file: {"done", "total", "offset", "pos" (in the file), "paused"}
         self.source_done: dict | None = None        # file: {"start", "position", "complete"} when it ended
         self.stop_requested = False                 # Stop was pressed (not a crash)
+        self.stop_now = False                       # ... then "Stop now": skipping the remaining work
         self.session_start: datetime | None = None
         # speech = seconds of the phrase being recorded (None = silence);
         # current = chunk Whisper is working on; pending = chunks waiting in the queue
@@ -152,13 +163,13 @@ class Recorder:
         return {
             "state": self.state, "detail": self.detail, "project": self.project, "sid": self.sid,
             "started_at": self.started_at, "listening_at": self.listening_at, "lang": self.lang,
-            "engine": self.engine, "diarization": self.diarization, "error": self.error, "active": self.active,
+            "engine": self.engine, "extra_engines": self.extra_engines, "diarization": self.diarization, "error": self.error, "active": self.active,
             "activity": self.activity, "options": self.options, "pipeline": self.pipeline,
             "muted": self.muted, "auto_frames": self.auto_frames, "frame_stats": self.frame_stats,
             "minutes": self.options.get("minutes"),
             "source": self.options.get("source") or "mic", "source_app": self.options.get("source_app") or "",
             "source_name": self.options.get("source_name") or "", "source_progress": self.source_progress,
-            "source_done": self.source_done,
+            "source_done": self.source_done, "stop_now": self.stop_now,
         }
 
     def live_session(self) -> dict:
@@ -210,7 +221,7 @@ class Recorder:
         cmd = [python, "-u", str(ROOT / "main.py"), project, str(float(opts.get("minutes") or 180)),
                "--events", str(events_path), "--control-stdin", "--capture-config", str(CAPTURE_CONFIG),
                "--lang", str(opts.get("lang") or "auto"), "--pause", str(float(opts.get("pause") or 1.5)),
-               "--vocab-file", str(S.notes_path(project).resolve())]
+               "--vocab-file", str(S.notes_path(project).resolve()), "--project-dir", str(pdir.resolve())]
         engine = str(opts.get("engine") or "whisper")
         if engine not in ENGINES:
             raise HTTPException(400, f"Unknown engine: {engine}")
@@ -218,6 +229,10 @@ class Recorder:
             raise HTTPException(400, "GigaAM recognizes Russian only; pick Auto/RU or another engine")
         if engine != "whisper":
             cmd += ["--engine", engine]
+        extra = extra_engines(opts.get("extra_engines"), engine, str(opts.get("lang") or "auto"))
+        if extra:
+            cmd += ["--extra-engines", ",".join(extra)]
+        self.extra_engines = extra
         if str(opts.get("source") or "mic") not in FILE_SOURCES:
             cmd.append("--wait-go")         # a file has nobody to wait for
         self.engine = engine
@@ -282,8 +297,8 @@ class Recorder:
             env=native_helpers.child_env(), limit=STREAM_LIMIT)
         if not opts.get("batch"):       # the queue's runs don't change the UI's choices
             S.save_settings({"last_project": project, **{k: opts[k] for k in
-                             ("engine", "lang", "speakers", "minutes", "pause", "save_audio", "auto_frames",
-                              "source", "source_app")
+                             ("engine", "extra_engines", "lang", "speakers", "minutes", "pause", "save_audio",
+                              "auto_frames", "source", "source_app")
                              if k in opts}})
         self.set_state("loading", "Starting recognizer")
         loop = asyncio.get_running_loop()
@@ -315,9 +330,19 @@ class Recorder:
             await self._send(f"MINUTES {minutes}")
         hub.emit({"type": "recorder", **self.snapshot()})
 
-    async def stop(self):
+    async def stop(self, now: bool = False):
+        """Stop: finish the phrases and frames in flight, then save. now=True (also while a
+        normal stop is under way): skip them, keeping what is already transcribed."""
         if not self.active:
             return
+        if now:
+            self.stop_requested = self.stop_now = True
+            await self._send("STOP NOW")
+            if self.state in ("loading", "ready", "listening", "stopping"):
+                self.set_state("finalizing", "Stopping now")
+            return
+        if self.stop_requested:
+            return              # a second SIGINT would mean "stop now" to the recognizer
         self.stop_requested = True
         self.interrupt()
         if self.state in ("loading", "ready", "listening"):
@@ -782,7 +807,8 @@ class ServerRunner:
             o["continue_sid"] = ""
         local = task.get("kind") == "file"
         await recorder.start({
-            "project": task["project"], "engine": o["engine"], "lang": o["lang"], "speakers": o["speakers"],
+            "project": task["project"], "engine": o["engine"], "extra_engines": o["extra_engines"],
+            "lang": o["lang"], "speakers": o["speakers"],
             "pause": o["pause"], "minutes": 600, "source": "file" if task.get("audio_only") else "video",
             "source_file": file.name, "source_name": task.get("title") or file.name, "auto_frames": o["auto_frames"],
             "start": o["start"], "continue_sid": o["continue_sid"], "batch": task["id"],
@@ -825,6 +851,13 @@ class ServerRunner:
         elif recorder.state == "error" and not res["complete"]:
             res["error"] = f"{recorder.error}\n{recorder.detail}".strip()
         return res
+
+    async def facts(self, task, stage, sid, update):
+        update(note="Extracting facts", line="")
+        while insight_jobs.running(task["project"], sid, "facts"):
+            await asyncio.sleep(2)
+        job = await insight_jobs.run(task["project"], sid, "facts")
+        return {"ok": job["status"] == "done", "error": job.get("error", "")}
 
     async def beautify(self, task, stage, sid, update):
         key = (task["project"], sid)
@@ -1143,10 +1176,30 @@ class LocalOnly:
         await self.app(scope, receive, send)
 
 
+class TranscriptFiles:
+    """/files/<transcript>/<path>: the transcript's files, from whichever project folder has it."""
+
+    def __init__(self):
+        self.apps: dict[str, StaticFiles] = {}
+
+    async def __call__(self, scope, receive, send):
+        root_path = scope.get("root_path", "")
+        route = scope["path"][len(root_path):] if scope["path"].startswith(root_path) else scope["path"]
+        name = unquote(route.lstrip("/").split("/", 1)[0])
+        try:
+            root = S.project_dir(name).parent if name else S.PROJECTS_DIR
+        except ValueError:
+            root = S.PROJECTS_DIR
+        key = str(root)
+        if key not in self.apps:
+            self.apps[key] = StaticFiles(directory=key, check_dir=False)
+        await self.apps[key](scope, receive, send)
+
+
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(LocalOnly)
 S.PROJECTS_DIR.mkdir(exist_ok=True)
-app.mount("/files", StaticFiles(directory=str(S.PROJECTS_DIR)), name="files")
+app.mount("/files", TranscriptFiles(), name="files")
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
 
@@ -1224,6 +1277,8 @@ async def ai_set(data: dict = Body(...)):
             _err(ValueError("Unknown provider"))
         upd.update(api_provider=provider, api_model=(data.get("model") or "").strip(),
                    api_base_url=llm_api.normalize_base_url(provider, data.get("base_url") or ""))
+        if "thinking" in data:
+            upd["api_thinking"] = bool(data["thinking"])
         if "chat_model" in data:
             upd["api_chat_model"] = (data.get("chat_model") or "").strip()
         elif provider != settings.get("api_provider"):
@@ -1317,27 +1372,27 @@ async def set_settings(data: dict = Body(...)):
 
 
 @app.get("/api/projects")
-async def projects():
-    return S.list_projects()
+async def projects(folder: str = ""):
+    """Transcripts (the code's projects), of one project folder when given."""
+    return S.list_projects(folder or None)
 
 
 @app.post("/api/projects")
 async def create_project(data: dict = Body(...)):
     try:
         name = S.safe_name(data.get("name", ""))
+        pdir = S.create_project(name, data.get("folder") or None)
     except ValueError as e:
         _err(e)
-    for sub in ("transcripts", "screenshots", "docs"):
-        (S.PROJECTS_DIR / name / sub).mkdir(parents=True, exist_ok=True)
-    return {"name": name}
+    return {"name": name, "folder": S.folder_of(name)["id"], "notes": (pdir / "notes.md").exists()}
 
 
 @app.get("/api/projects/overview")
-async def projects_overview():
-    """Every project with its sessions, Beautified versions and latest document title (Manage page)."""
+async def projects_overview(folder: str = ""):
+    """Every transcript with its sessions, Beautified versions and latest document title (Manage page)."""
     def build():
         out = []
-        for p in S.list_projects():
+        for p in S.list_projects(folder or None):
             try:
                 o = S.project_overview(p["name"])
             except ValueError:
@@ -1372,6 +1427,10 @@ async def project_rename(project: str, data: dict = Body(...)):
         new = await asyncio.to_thread(S.rename_project, project, data.get("name", ""))
     except (ValueError, OSError) as e:
         _err(e)
+    try:
+        knowledge.rename_transcript(S.folder_of(new), project, new)
+    except OSError:
+        pass
     for key in [k for k in jobs.jobs if k[0] == project]:
         jobs.jobs.pop(key, None)
     if batch_queue:
@@ -1491,6 +1550,430 @@ async def notes_speaker(project: str, data: dict = Body(...)):
     text = S.add_speaker(project, quote, speaker, (data.get("time") or "").strip())
     hub.emit({"type": "notes", "project": project, "text": text})
     return {"text": text}
+
+
+@app.post("/api/projects/{project}/notes/to-folder")
+async def notes_to_folder(project: str, data: dict = Body(...)):
+    """Notes lines (a selection, or all the notes) → the project folder's notes, which every
+    transcript of the project gets (Beautify reads them; new transcripts start with them)."""
+    try:
+        folder = S.folder_of(project)
+        text = data.get("text")
+        text = S.load_notes(project) if text is None or not str(text).strip() else str(text)
+        notes, added = await asyncio.to_thread(knowledge.merge_notes, folder, text)
+    except ValueError as e:
+        _err(e)
+    hub.emit({"type": "knowledge", "folder": folder["id"]})
+    return {"added": added, "folder": folder["id"], "folder_name": folder["name"],
+            "path": str(S.folder_notes_path(folder))}
+
+
+# ── Project folders (the UI's projects) and their knowledge ─────────────────
+
+def _folder_public(f: dict) -> dict:
+    root = S.transcripts_root(f)
+    count = sum(1 for p in S.list_projects(f["id"]))
+    return {**f, "transcripts": str(root), "knowledge": str(S.knowledge_dir(f)), "count": count,
+            "exists": Path(f["path"]).is_dir()}
+
+
+class FactsJobs:
+    """Extract facts, one project folder at a time per folder, one transcript after another."""
+
+    def __init__(self):
+        self.jobs: dict[str, dict] = {}
+
+    def public(self, fid: str) -> dict | None:
+        j = self.jobs.get(fid)
+        return {k: v for k, v in j.items() if not k.startswith("_")} if j else None
+
+    def running(self, fid: str) -> bool:
+        return bool(self.jobs.get(fid, {}).get("status") == "running")
+
+    def emit(self, fid: str):
+        hub.emit({"type": "facts", "folder": fid, "job": self.public(fid)})
+
+    def start(self, folder: dict, force: list[str]) -> dict:
+        fid = folder["id"]
+        if self.running(fid):
+            raise ValueError("Extraction is already running in this project")
+        todo = knowledge.pending(folder, force)
+        job = {"status": "running", "todo": todo, "done": [], "errors": {}, "current": "", "step": "",
+               "started": time.time(), "stop": False, "force": list(force)}
+        self.jobs[fid] = job
+        asyncio.get_running_loop().create_task(self._run(folder, job))
+        self.emit(fid)
+        return self.public(fid)
+
+    async def _run(self, folder: dict, job: dict):
+        fid = folder["id"]
+        settings = S.load_settings()
+        loop = asyncio.get_running_loop()
+
+        def step(text):
+            def apply():
+                job["step"] = text
+                self.emit(fid)
+            loop.call_soon_threadsafe(apply)
+        try:
+            for name in list(job["todo"]):
+                if job["stop"]:
+                    job["status"] = "stopped"
+                    break
+                job["current"], job["step"] = name, "reading"
+                self.emit(fid)
+                try:
+                    await asyncio.to_thread(knowledge.extract, folder, name, settings, step, name in job["force"])
+                    job["done"].append(name)
+                except Exception as e:
+                    msg = llm_api.explain(e) if not isinstance(e, (RuntimeError, ValueError)) else str(e)
+                    job["errors"][name] = msg[:400]
+                hub.emit({"type": "knowledge", "folder": fid})
+            else:
+                job["status"] = "done" if not job["errors"] or job["done"] else "failed"
+        except Exception as e:
+            job["status"] = "failed"
+            job["errors"]["*"] = str(e)[:400]
+        finally:
+            if job["status"] == "running":
+                job["status"] = "done"
+            job["current"], job["step"] = "", ""
+            job["finished"] = time.time()
+            self.emit(fid)
+
+
+facts_jobs = FactsJobs()
+
+
+def _folder(fid: str) -> dict:
+    try:
+        return S.get_folder(fid)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/projects")
+async def folders_page():
+    return FileResponse(WEB_DIR / "projects.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/folders")
+async def folders_list():
+    return await asyncio.to_thread(lambda: [_folder_public(f) for f in S.load_folders()])
+
+
+@app.post("/api/folders")
+async def folders_add(data: dict = Body(...)):
+    try:
+        f = await asyncio.to_thread(S.add_folder, str(data.get("name") or ""), str(data.get("path") or ""))
+    except (ValueError, OSError) as e:
+        _err(e)
+    taken = [p["name"] for p in S.list_projects() if p["folder"] != f["id"]
+             and (S.transcripts_root(f) / p["name"]).is_dir()]
+    hub.emit({"type": "folders_changed"})
+    return {**_folder_public(f), "shadowed": taken}
+
+
+@app.post("/api/folders/pick")
+async def folders_pick():
+    """The system's folder dialog → a path for a new project folder."""
+    if native_helpers.IS_MAC:
+        cmd = ["osascript", "-e", "activate", "-e",
+               'return POSIX path of (choose folder with prompt "Folder for the project")']
+    elif native_helpers.IS_WINDOWS:
+        cmd = ["powershell", "-NoProfile", "-STA", "-Command",
+               "Add-Type -AssemblyName System.Windows.Forms;"
+               "$d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Folder for the project';"
+               "$o = New-Object System.Windows.Forms.Form; $o.TopMost = $true;"
+               "[Console]::OutputEncoding = [Text.Encoding]::UTF8;"
+               "if ($d.ShowDialog($o) -eq 'OK') { $d.SelectedPath }"]
+    else:
+        cmd = ["zenity", "--file-selection", "--directory", "--title=Folder for the project"]
+    try:
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.PIPE)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+    except FileNotFoundError:
+        raise HTTPException(501, "No folder dialog here: type the folder's full path instead")
+    except asyncio.TimeoutError:
+        proc.kill()
+        return {"path": ""}
+    # As the dialog gives it: a trailing separator is harmless, and stripping it would turn C:\ into C:
+    return {"path": out.decode("utf-8", "replace").strip()}
+
+
+@app.post("/api/folders/{fid}")
+async def folders_rename(fid: str, data: dict = Body(...)):
+    try:
+        f = S.update_folder(fid, str(data.get("name") or ""))
+    except ValueError as e:
+        _err(e)
+    hub.emit({"type": "folders_changed"})
+    return _folder_public(f)
+
+
+@app.delete("/api/folders/{fid}")
+async def folders_remove(fid: str):
+    """Forget a project folder (nothing on disk is deleted)."""
+    if facts_jobs.running(fid):
+        _err(ValueError("Facts are being extracted in this project"))
+    f = _folder(fid)
+    busy = [p["name"] for p in S.list_projects(fid) if _project_busy(p["name"])]
+    if busy:
+        _err(ValueError(f"“{busy[0]}” is busy: {_project_busy(busy[0]).lower()}"))
+    try:
+        S.remove_folder(f["id"])
+    except ValueError as e:
+        _err(e)
+    hub.emit({"type": "folders_changed"})
+    return {"ok": True}
+
+
+@app.post("/api/folders/{fid}/reveal")
+async def folders_reveal(fid: str, data: dict = Body(...)):
+    f = _folder(fid)
+    what = str(data.get("what") or "folder")
+    if what == "knowledge":
+        path = S.knowledge_dir(f)
+        path.mkdir(parents=True, exist_ok=True)
+    elif what == "transcripts":
+        path = S.transcripts_root(f)
+    elif what == "folder":
+        path = Path(f["path"])
+    else:
+        try:
+            path = knowledge._safe_file(f, what)
+        except ValueError as e:
+            _err(e)
+    if not path.exists():
+        raise HTTPException(404, "Not found")
+    try:
+        native_helpers.reveal(path)
+    except OSError as e:
+        raise HTTPException(500, f"Could not open the folder: {e}")
+    return {"ok": True}
+
+
+@app.get("/api/folders/{fid}/knowledge")
+async def knowledge_overview(fid: str):
+    f = _folder(fid)
+
+    def build():
+        return {"folder": _folder_public(f), "files": knowledge.list_files(f),
+                "transcripts": knowledge.transcripts_status(f)}
+    return {**await asyncio.to_thread(build), "job": facts_jobs.public(fid)}
+
+
+@app.get("/api/folders/{fid}/knowledge/{name}")
+async def knowledge_read(fid: str, name: str):
+    try:
+        return {"name": name, "text": knowledge.read_file(_folder(fid), name)}
+    except ValueError as e:
+        _err(e)
+
+
+@app.put("/api/folders/{fid}/knowledge/{name}")
+async def knowledge_write(fid: str, name: str, data: dict = Body(...)):
+    try:
+        knowledge.write_file(_folder(fid), name, str(data.get("text") or ""))
+    except ValueError as e:
+        _err(e)
+    hub.emit({"type": "knowledge", "folder": fid})
+    return {"ok": True}
+
+
+@app.delete("/api/folders/{fid}/knowledge/{name}")
+async def knowledge_delete(fid: str, name: str):
+    try:
+        knowledge.delete_file(_folder(fid), name)
+    except ValueError as e:
+        _err(e)
+    hub.emit({"type": "knowledge", "folder": fid})
+    return {"ok": True}
+
+
+@app.post("/api/folders/{fid}/extract")
+async def knowledge_extract(fid: str, data: dict = Body(default={})):
+    ai = llm_api.status(S.load_settings(), bool(claude_cli.claude_binary()))
+    if not ai["ready"]:
+        _err(RuntimeError(f"AI is not set up: {ai['problem']} (Settings → AI)"))
+    try:
+        return facts_jobs.start(_folder(fid), [str(x) for x in (data.get("force") or [])])
+    except ValueError as e:
+        _err(e)
+
+
+@app.post("/api/folders/{fid}/extract/stop")
+async def knowledge_extract_stop(fid: str):
+    j = facts_jobs.jobs.get(fid)
+    if j and j["status"] == "running":
+        j["stop"] = True
+        facts_jobs.emit(fid)
+    return {"ok": True}
+
+
+@app.get("/api/folders/{fid}/prompts")
+async def folder_prompts(fid: str):
+    """The project's Facts and Summary prompts (same shape as a transcript's Beautify prompts)."""
+    f = _folder(fid)
+    return {"folder": f["id"], "name": f["name"], "prompts": knowledge.prompts_payload(f)}
+
+
+@app.put("/api/folders/{fid}/prompts")
+async def folder_prompts_save(fid: str, data: dict = Body(...)):
+    """{name: text}; null (or the default text) resets a prompt to the built-in one."""
+    f = _folder(fid)
+    try:
+        for name, text in data.items():
+            knowledge.save_prompt(f, name, None if text is None else str(text))
+    except ValueError as e:
+        _err(e)
+    return {"folder": f["id"], "name": f["name"], "prompts": knowledge.prompts_payload(f)}
+
+
+@app.put("/api/folders/{fid}/import")
+async def folder_import(fid: str, request: Request, name: str, mtime: float = 0):
+    """One meeting transcript (.vtt, .srt, Teams .docx/.txt) → a new transcript in the project."""
+    f = _folder(fid)
+    data = await request.body()
+    try:
+        res = await asyncio.to_thread(imports.import_file, name, data, f["id"], None, mtime or None)
+    except (ValueError, KeyError, zipfile.BadZipFile) as e:
+        _err(ValueError(f"Can't import {name}: {e}"))
+    hub.emit({"type": "projects_changed"})
+    return res
+
+
+@app.post("/api/folders/{fid}/import/queue")
+async def folder_import_queue(fid: str, data: dict = Body(...)):
+    """Imported sessions → the batch queue, to be beautified and/or have their facts extracted
+    one after another: {"items": [{project, sid}], "beautify": bool, "facts": bool}."""
+    f = _folder(fid)
+    specs = [{"kind": "transcript", "url": "", "project": str(i.get("project") or ""), "sid": str(i.get("sid") or ""),
+              "title": str(i.get("title") or ""), "folder": f["id"], "beautify": bool(data.get("beautify")),
+              "facts": bool(data.get("facts"))} for i in data.get("items") or []]
+    try:
+        added = batch_queue.add(specs)
+    except ValueError as e:
+        _err(e)
+    batch_orch.kick()
+    return {"added": [t["id"] for t in added]}
+
+
+# ── Facts and summary of a session ───────────────────────────────────────────
+
+class InsightJobs:
+    """Extract facts / Generate only summary for one session (knowledge.generate), in the background."""
+
+    def __init__(self):
+        self.jobs: dict[tuple[str, str, str], dict] = {}
+
+    def running(self, project: str, sid: str, kind: str) -> bool:
+        return self.jobs.get((project, sid, kind), {}).get("status") == "running"
+
+    def emit(self, project, sid, kind):
+        hub.emit({"type": "insight", "project": project, "sid": sid, "kind": kind,
+                  "job": self.jobs.get((project, sid, kind))})
+
+    def _new(self, project: str, sid: str, kind: str) -> dict:
+        key = (project, sid, kind)
+        if self.running(*key):
+            raise ValueError("It is already running")
+        job = {"status": "running", "step": "reading", "started": time.time(), "error": ""}
+        self.jobs[key] = job
+        self.emit(*key)
+        return job
+
+    async def run(self, project: str, sid: str, kind: str) -> dict:
+        """Start it and wait until it ends; the job dict."""
+        return await self._work(project, sid, kind, self._new(project, sid, kind))
+
+    async def _work(self, project: str, sid: str, kind: str, job: dict) -> dict:
+        key = (project, sid, kind)
+        loop = asyncio.get_running_loop()
+
+        def step(t):
+            def apply():
+                job["step"] = t
+                self.emit(*key)
+            loop.call_soon_threadsafe(apply)
+        try:
+            await asyncio.to_thread(knowledge.generate, project, sid, kind, S.load_settings(), step)
+            job["status"] = "done"
+        except Exception as e:
+            job["status"] = "failed"
+            job["error"] = (llm_api.explain(e) if not isinstance(e, (RuntimeError, ValueError)) else str(e))[:400]
+        job["finished"] = time.time()
+        self.emit(*key)
+        if kind == "facts":
+            hub.emit({"type": "knowledge", "folder": S.folder_of(project)["id"]})
+        return job
+
+    def start(self, project: str, sid: str, kind: str) -> dict:
+        job = self._new(project, sid, kind)
+        asyncio.get_running_loop().create_task(self._work(project, sid, kind, job))
+        return job
+
+
+insight_jobs = InsightJobs()
+
+
+def _insights_state(project: str, sid: str) -> dict:
+    return {"insights": knowledge.session_insights(project, sid),
+            "jobs": {k: insight_jobs.jobs.get((project, sid, k)) for k in knowledge.KINDS},
+            "knowledge_file": (knowledge.load_state(S.folder_of(project)).get(project) or {}).get("file", "")}
+
+
+@app.get("/api/projects/{project}/sessions/{sid}/insights")
+async def insights_get(project: str, sid: str):
+    try:
+        return await asyncio.to_thread(_insights_state, project, sid)
+    except ValueError as e:
+        _err(e)
+
+
+@app.get("/api/projects/{project}/sessions/{sid}/insights/{kind}")
+async def insight_read(project: str, sid: str, kind: str):
+    try:
+        return {"kind": kind, "text": knowledge.read_insight(project, sid, kind)}
+    except ValueError as e:
+        _err(e)
+
+
+@app.post("/api/projects/{project}/sessions/{sid}/insights/{kind}")
+async def insight_run(project: str, sid: str, kind: str):
+    if kind not in knowledge.KINDS:
+        _err(ValueError(f"Unknown kind: {kind}"))
+    ai = llm_api.status(S.load_settings(), bool(claude_cli.claude_binary()))
+    if not ai["ready"]:
+        _err(RuntimeError(f"AI is not set up: {ai['problem']} (Settings → AI)"))
+    if not S.transcript_path(project, sid).exists():
+        raise HTTPException(404, "No such session")
+    try:
+        return insight_jobs.start(project, sid, kind)
+    except ValueError as e:
+        _err(e)
+
+
+@app.put("/api/projects/{project}/sessions/{sid}/insights/{kind}")
+async def insight_save(project: str, sid: str, kind: str, data: dict = Body(...)):
+    try:
+        await asyncio.to_thread(knowledge.write_insight, project, sid, kind, str(data.get("text") or ""))
+    except ValueError as e:
+        _err(e)
+    insight_jobs.emit(project, sid, kind)
+    return await asyncio.to_thread(_insights_state, project, sid)
+
+
+@app.delete("/api/projects/{project}/sessions/{sid}/insights/{kind}")
+async def insight_delete(project: str, sid: str, kind: str):
+    try:
+        await asyncio.to_thread(knowledge.delete_insight, project, sid, kind)
+    except ValueError as e:
+        _err(e)
+    insight_jobs.jobs.pop((project, sid, kind), None)
+    insight_jobs.emit(project, sid, kind)
+    return {"ok": True}
 
 
 # ── External transcripts (e.g. Teams) of the same meeting ───────────────────
@@ -1705,8 +2188,8 @@ async def reveal(data: dict = Body(...)):
     url = str(data.get("url") or "")
     if not url.startswith("/files/"):
         raise HTTPException(400, "Not a project file")
-    path = (S.PROJECTS_DIR / unquote(url[len("/files/"):].split("?")[0])).resolve()
-    if not path.is_relative_to(S.PROJECTS_DIR.resolve()) or not path.exists():
+    path = S.files_path(unquote(url[len("/files/"):].split("?")[0]))
+    if not path or not path.exists():
         raise HTTPException(404, "File not found")
     try:
         native_helpers.reveal(path)
@@ -1762,16 +2245,16 @@ async def batch_parse(data: dict = Body(...)):
 async def batch_pick():
     """The system's Open dialog (the server runs on this machine) → paths of local video /
     audio files. A browser can't tell a file's path, and these files are read in place."""
-    exts = sorted(s.lstrip(".") for s in batch.LOCAL_VIDEO_SUFFIXES + batch.LOCAL_AUDIO_SUFFIXES)
+    exts = sorted(s.lstrip(".") for s in batch.LOCAL_VIDEO_SUFFIXES + batch.LOCAL_AUDIO_SUFFIXES + batch.TRANSCRIPT_SUFFIXES)
     if native_helpers.IS_MAC:
         types = ", ".join(f'"{e}"' for e in exts)
         cmd = ["osascript", "-e", "activate", "-e",
-               f'set fs to choose file with prompt "Video or audio files to transcribe" of type {{{types}}} '
+               f'set fs to choose file with prompt "Video, audio or transcript files" of type {{{types}}} '
                'with multiple selections allowed', "-e",
                'set out to ""', "-e", 'repeat with f in fs', "-e",
                'set out to out & POSIX path of f & linefeed', "-e", "end repeat", "-e", "return out"]
     elif native_helpers.IS_WINDOWS:
-        filt = "Video and audio|" + ";".join(f"*.{e}" for e in exts) + "|All files|*.*"
+        filt = "Video, audio, transcripts|" + ";".join(f"*.{e}" for e in exts) + "|All files|*.*"
         cmd = ["powershell", "-NoProfile", "-STA", "-Command",
                "Add-Type -AssemblyName System.Windows.Forms;"
                "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true;"
@@ -1874,8 +2357,8 @@ async def record_start(data: dict = Body(...)):
 
 
 @app.post("/api/record/stop")
-async def record_stop():
-    await recorder.stop()
+async def record_stop(data: dict = Body(default={})):
+    await recorder.stop(now=bool(data.get("now")))
     return recorder.snapshot()
 
 

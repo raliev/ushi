@@ -18,8 +18,10 @@
     </div>
 
     <nav class="crumbs">
-      <button class="crumb" id="projectBtn" data-menu="projectMenu"><span class="crumb-label">Project</span><span class="crumb-value" id="projectName">-</span><svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button>
-      <a class="icon-btn crumb-edit" id="manageBtn" href="/manage" title="Manage projects: rename, delete, open"><svg viewBox="0 0 20 20" class="ico"><path d="M13.5 3.5l3 3L7 16H4v-3z"/><path d="M11.5 5.5l3 3"/></svg></a>
+      <button class="crumb" id="folderBtn" data-menu="folderMenu"><span class="crumb-label">Project</span><span class="crumb-value" id="folderName">-</span><svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button>
+      <span class="crumb-sep">/</span>
+      <button class="crumb" id="projectBtn" data-menu="projectMenu"><span class="crumb-label">Transcript</span><span class="crumb-value" id="projectName">-</span><svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button>
+      <a class="icon-btn crumb-edit" id="manageBtn" href="/manage" title="Manage transcripts: rename, delete, open"><svg viewBox="0 0 20 20" class="ico"><path d="M13.5 3.5l3 3L7 16H4v-3z"/><path d="M11.5 5.5l3 3"/></svg></a>
       <span class="crumb-sep">/</span>
       <button class="crumb" id="sessionBtn" data-menu="sessionMenu"><span class="crumb-label">Session</span><span class="crumb-value" id="sessionName">-</span><svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button>
     </nav>
@@ -49,6 +51,8 @@
         <div class="tabs" id="mainTabs">
           <button class="tab active" data-tab="live">Transcript <span class="tab-count" id="lineCount"></span></button>
           <button class="tab" data-tab="beautified">Beautified <span class="tab-badge" id="versionBadge"></span></button>
+          <button class="tab hidden" data-tab="summary" id="tabSummary" title="Generate only summary (Beautify menu)">Summary <span class="tab-dot hidden" id="summaryDot"></span></button>
+          <button class="tab hidden" data-tab="facts" id="tabFacts" title="Extract facts (Beautify menu): who said what, when and in what context">Facts <span class="tab-count" id="factsCount"></span></button>
         </div>
         <div class="beautify-ctl" id="beautifyCtl"></div>
       </div>
@@ -56,6 +60,16 @@
       <div class="tab-body" id="tab-live">
         <div class="transcript" id="transcript"></div>
         <button class="jump-live hidden" id="jumpLive">↓ Jump to live</button>
+      </div>
+
+      <div class="tab-body hidden" id="tab-summary">
+        <div class="doc-toolbar" id="sumToolbar"></div>
+        <div class="insight-body" id="sumBody"></div>
+      </div>
+
+      <div class="tab-body hidden" id="tab-facts">
+        <div class="doc-toolbar" id="factsToolbar"></div>
+        <div class="insight-body" id="factsBody"></div>
       </div>
 
       <div class="tab-body hidden" id="tab-beautified">
@@ -102,13 +116,13 @@
       </div>
 
       <div class="side-body hidden" id="side-notes">
-        <div class="notes-help">Sent with every <b>Beautify</b> and <b>Ask</b> request in this project: who's who, the client, what was wrong last time. <b>Select text in the transcript</b> to add a correction or say who said it. Corrections also guide live recognition.</div>
+        <div class="notes-help">Sent with every <b>Beautify</b> and <b>Ask</b> request for this transcript: who's who, the client, what was wrong last time. <b>Select text in the transcript</b> to add a correction or say who said it. Corrections also guide live recognition.</div>
         <div class="ext-box" id="extBox">
           <div class="ext-head"><span class="ext-title">External transcript</span><button class="ghost-btn small" id="extUploadBtn" title="Teams transcript of the same meeting (.vtt, .docx, .txt)">Upload…</button><input type="file" id="extFile" accept=".vtt,.docx,.txt,.srt,.md" multiple hidden></div>
           <div class="ext-list" id="extList"></div>
         </div>
         <textarea class="notes-area" id="notesArea" spellcheck="true" placeholder="e.g.&#10;We are the ... team. Client: ... &#10;Speaker at 11:06 is .....&#10;Don't call the system “XXXXX” - it's XXXXXY.&#10;&#10;## Corrections (speech-to-text: heard → meant)&#10;- &quot;hybrids&quot; → &quot;Hybris&quot;&#10;&#10;## Who said it (quote &lt;-- who said it)&#10;- &quot;Let's come back to pricing later&quot; &lt;-- Jane Doe"></textarea>
-        <div class="notes-foot"><span class="mono" id="notesPath" data-no-i18n></span></div>
+        <div class="notes-foot"><span class="mono" id="notesPath" data-no-i18n></span><button class="link-btn notes-share" id="notesToFolder" title="Add these notes (or the selected lines) to the project's notes: every transcript of the project gets them">Send to project knowledge</button></div>
       </div>
     </aside>
   </main>
@@ -127,6 +141,7 @@
 </div>
 
 <!-- Menus / popovers -->
+<div class="menu hidden" id="folderMenu"></div>
 <div class="menu hidden" id="projectMenu"></div>
 <div class="menu hidden" id="sessionMenu"></div>
 <div class="menu hidden" id="beautifyMenu"></div>

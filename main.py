@@ -58,8 +58,15 @@ SENTENCE_END_RE = re.compile(r"[.!?…][»\"\')\]]*$")
 audio_queue: queue.Queue[np.ndarray] = queue.Queue()   # main channel (mic, app or file); None = end of input
 app_queue: queue.Queue[np.ndarray] = queue.Queue()     # second channel in app+mic mode (the app)
 transcribe_queue: queue.Queue = queue.Queue()      # items: (t_start, audio, label)
+alt_queues: list[queue.Queue] = []                  # --extra-engines: the same items, one queue per engine
 embed_queue: queue.Queue = queue.Queue()            # items: (t_start, t_end, audio)
 stop_event = threading.Event()
+# "Stop now" (STOP NOW on stdin, or a second Ctrl+C): skip what a normal stop still waits for
+# (queued phrases, the rest of the phrase being transcribed, frames, frame OCR, embeddings).
+# What is already transcribed is kept and saved as usual.
+abort_event = threading.Event()
+resume_at: float | None = None   # earliest speech dropped by a stop-now (seconds, like t_start)
+stop_asked = threading.Event()   # the user asked to stop (stop_event is also set by the end of a file)
 screenshot_dir: Path | None = None
 ocr_queue: queue.Queue[str] = queue.Queue()
 frame_ocr_queue: queue.Queue = queue.Queue()   # (path, frame id): after the screenshots
@@ -254,7 +261,8 @@ def file_feeder(audio: np.ndarray, realtime: bool = False, offset: float = 0.0):
                 break
         else:
             # Stay a little ahead of the VAD, and don't run far ahead of the recognizer either.
-            while (audio_queue.qsize() > 50 or transcribe_queue.qsize() > 3) and not stop_event.is_set():
+            while ((audio_queue.qsize() > 50 or max([transcribe_queue.qsize()] + [q.qsize() for q in alt_queues]) > 3)
+                   and not stop_event.is_set()):
                 stop_event.wait(0.05)
         chunk = audio[i:i + APP_CHUNK]
         audio_queue.put(chunk)
@@ -275,7 +283,11 @@ def video_frames_worker(path: Path, start: float, end: float | None, interval: f
     so AUTO OFF / ON resumes there)."""
     begin = file_pos if begin is None else begin
     if live_frames is not None:
-        live_frames.wait_ready()
+        # The picture filter's model (loaded or failed); a stop doesn't wait for it.
+        while not live_frames.wait_ready(0.2) and not halt.is_set() and not abort_event.is_set():
+            pass
+        if halt.is_set() or abort_event.is_set():
+            return
     tmp_dir = screenshot_dir / ".frames"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -438,6 +450,66 @@ LANG_RECHECK_INTERVAL = 200 # words between periodic re-checks
 LANG_WINDOW = 300           # sliding window size for re-checks
 
 
+def note_dropped(t: float):
+    global resume_at
+    t = float(t)        # ASR times can be numpy floats
+    resume_at = t if resume_at is None else min(resume_at, t)
+
+
+def request_stop(now: bool = False):
+    """STOP: finish the work in flight, then save. A second request (or now=True) stops now."""
+    if now or stop_asked.is_set():
+        if not abort_event.is_set():
+            print("\nStopping now: skipping the remaining work...")
+            abort_event.set()
+            events.emit("status", state="finalizing", detail="Stopping now")
+    else:
+        print("\nStopping...")
+        events.emit("status", state="stopping")
+    stop_asked.set()
+    stop_event.set()
+
+
+def enqueue_speech(item):
+    """A speech segment for the main engine and for every extra engine."""
+    transcribe_queue.put(item)
+    for q in alt_queues:
+        q.put(item)
+
+
+def alt_transcription_worker(asr_engine, q, output_file, session_data, lang_mode):
+    """Daemon thread (--extra-engines): another engine's take on the same speech segments,
+    one "[HH:MM:SS] [label] text" line per segment in transcripts/alt/<sid>.<engine>.txt.
+    Beautify compares it with the main transcript and keeps the better wording."""
+    while True:
+        item = q.get()
+        if item is None:
+            q.task_done()
+            break
+        seg_t_start, segment_audio, label = item
+        try:
+            if abort_event.is_set():        # stop now: the main transcript is what counts
+                continue                    # finally: task_done
+            # The main worker's detected language (auto mode), or the one that was set
+            lang = session_data.get("lang") if lang_mode == "auto" else lang_mode
+            if asr_engine.languages and lang and lang not in asr_engine.languages:
+                continue
+            segments = asr_engine.transcribe(
+                segment_audio, language=lang, word_timestamps=False,
+                hotwords=current_hotwords() if asr_engine.supports_hotwords else None)
+            text = " ".join(t for t in (seg.text.strip() for seg in segments) if t)
+            if text and vocab_correct and vocab_path is not None:
+                text = apply_corrections(text)
+            if text:
+                stamp = (session_data["start_time"] + timedelta(seconds=seg_t_start)).strftime("%H:%M:%S")
+                output_file.write(f"[{stamp}] {f'[{label}] ' if label else ''}{text}\n")
+                output_file.flush()
+        except Exception as e:
+            print(f"\r\033[K[{asr_engine.name} error] {e}", file=sys.stderr)
+        finally:
+            q.task_done()
+
+
 def transcription_worker(asr_engine, output_file, session_data, enable_diarization, lang_mode):
     """Daemon thread: transcribe speech segments and stream results to console."""
     # Language state
@@ -460,6 +532,11 @@ def transcription_worker(asr_engine, output_file, session_data, enable_diarizati
             break
 
         seg_t_start, segment_audio, label = item
+        if abort_event.is_set():        # stop now: not transcribed, the resume point goes back
+            note_dropped(seg_t_start)
+            transcribe_queue.task_done()
+            events.emit("chunk_done", t=round(seg_t_start, 2), queued=transcribe_queue.qsize())
+            continue
         tag = f"[{label}] " if label else ""
         # app+mic mode: only the app channel ("Them") goes to diarization; "Me" is known
         diarize_this = enable_diarization and label != "Me"
@@ -538,6 +615,10 @@ def transcription_worker(asr_engine, output_file, session_data, enable_diarizati
                                 t_start=seg_t_start + w.start,
                                 t_end=seg_t_start + w.end,
                             ))
+                if abort_event.is_set():    # stop now: keep what this phrase has so far
+                    if seg.end < duration - 0.5:
+                        note_dropped(seg_t_start + seg.end)
+                    break
 
             if has_text:
                 sys.stdout.write("\n")
@@ -592,6 +673,7 @@ def transcription_worker(asr_engine, output_file, session_data, enable_diarizati
                     new_lang = detect_language(check_words)
                     if new_lang and new_lang != current_lang:
                         current_lang = new_lang
+                        session_data["lang"] = current_lang
                         sys.stdout.write(f"\r\033[K[lang] detected: {current_lang}\n")
                         sys.stdout.flush()
                         events.emit("lang", lang=current_lang)
@@ -616,8 +698,10 @@ def embed_worker(embedder, session_data):
             embed_queue.task_done()
             break
         t_start, t_end, audio = item
-        count += 1
         try:
+            if abort_event.is_set():
+                continue                # finally: task_done
+            count += 1
             vector = embedder.embed(audio)
             session_data["windows"].append(EmbeddingWindow(
                 vector=vector, t_start=t_start, t_end=t_end,
@@ -708,7 +792,7 @@ def vad_loop(vad_model, source=audio_queue, label=None):
                 queued = speech_count >= min_speech_chunks
                 t_start = speech_start_sample / SAMPLE_RATE
                 if queued:
-                    transcribe_queue.put((t_start, speech_buffer.copy(), label))
+                    enqueue_speech((t_start, speech_buffer.copy(), label))
                 events.emit("speech_end", queued=queued, t=round(t_start, 2),
                             duration=round(len(speech_buffer) / SAMPLE_RATE, 1), cut=cut)
                 speech_buffer = np.array([], dtype=np.float32)
@@ -721,7 +805,7 @@ def vad_loop(vad_model, source=audio_queue, label=None):
         sys.stdout.write("\r\033[K")
         sys.stdout.flush()
         t_start = speech_start_sample / SAMPLE_RATE
-        transcribe_queue.put((t_start, speech_buffer.copy(), label))
+        enqueue_speech((t_start, speech_buffer.copy(), label))
         events.emit("speech_end", queued=True, t=round(t_start, 2),
                     duration=round(len(speech_buffer) / SAMPLE_RATE, 1))
 
@@ -864,6 +948,8 @@ def ocr_worker():
             continue
 
         try:
+            if frame_id is not None and abort_event.is_set():
+                continue                # stop now: frames keep no text
             if not Path(image_path).exists():
                 print(f"[OCR skip] file not found: {image_path}", file=sys.stderr)
                 continue
@@ -903,9 +989,9 @@ def helper_reader(proc):
             events.emit("screenshot", path=path)
         elif line.startswith("FRAME:"):
             path = line[len("FRAME:"):]
-            if live_frames is not None:
+            if live_frames is not None and not mic_muted.is_set():
                 live_frames.put(path)
-            else:   # stray frame after AUTO OFF
+            else:   # stray frame after AUTO OFF, or taken just as the recording was paused
                 try:
                     os.unlink(path)
                 except OSError:
@@ -1069,6 +1155,11 @@ def main():
     parser.add_argument("--engine", choices=ENGINES, default="whisper",
                         help="Speech recognition engine: whisper (default, any language, hotwords), "
                              "gigaam (GigaAM v3, Russian only), parakeet (Parakeet TDT v3, ru/en/EU auto)")
+    parser.add_argument("--extra-engines", default="", metavar="NAMES",
+                        help="Also run these engines on the same speech (comma list, e.g. gigaam,parakeet); "
+                             "their lines go to transcripts/alt/<session>.<engine>.txt for Beautify to compare")
+    parser.add_argument("--project-dir", default=None,
+                        help="The project's folder (default: projects/<project>)")
     parser.add_argument("--asr-model", default=None,
                         help="Override the engine's model: a Whisper size, or an onnx-asr model name "
                              "(e.g. gigaam-v3-e2e-ctc)")
@@ -1174,6 +1265,30 @@ def main():
                 sys.exit(1)
 
     asr_engine, vad_model = load_models(args.engine, args.asr_model)
+    extra_engines = []      # [(engine, queue)]
+    for name in dict.fromkeys(x.strip() for x in args.extra_engines.split(",") if x.strip()):
+        if name == args.engine:
+            continue
+        if name not in ENGINES:
+            print(f"--extra-engines: unknown engine {name!r} (choose from {', '.join(ENGINES)})", file=sys.stderr)
+            sys.exit(1)
+        if name == "gigaam" and args.lang.lower() not in ("auto", "ru"):
+            print(f"[engines] gigaam recognizes Russian only: not run alongside with --lang {args.lang}")
+            continue
+        label = engine_label(name)
+        print(f"Loading {label} (extra engine)...")
+        events.emit("status", state="loading", detail=f"Loading {label}")
+        try:
+            extra = create_engine(name, device=DEVICE, model_size=MODEL_SIZE, compute_type=COMPUTE_TYPE,
+                                  beam_size=BEAM_SIZE)
+        except Exception as e:
+            print(f"[engines] {name} could not be loaded, going on without it: {e}", file=sys.stderr)
+            events.emit("error", where="engine", message=f"{name} could not be loaded: {e}")
+            continue
+        q = queue.Queue()
+        alt_queues.append(q)
+        extra_engines.append((extra, q))
+        print(f"{extra.label} loaded (extra engine).")
     if args.vocab_file and not asr_engine.supports_hotwords and not args.vocab_correct:
         print(f"[vocab] {args.engine} has no hotwords; vocab hints are ignored (add --vocab-correct "
               "to apply the notes' corrections to the output)")
@@ -1198,7 +1313,7 @@ def main():
             while True:
                 line = sys.stdin.readline()
                 cmd = line.strip().upper()
-                if not line or cmd == "STOP":
+                if not line or cmd.startswith("STOP"):
                     print("Cancelled before recording started.")
                     sys.exit(0)
                 if cmd == "GO":
@@ -1219,7 +1334,7 @@ def main():
 
     global screenshot_dir, save_audio_flag
 
-    project_dir = Path("projects") / args.project
+    project_dir = Path(args.project_dir) if args.project_dir else Path("projects") / args.project
     output_dir = project_dir / "transcripts"
     output_dir.mkdir(parents=True, exist_ok=True)
     screenshot_dir = project_dir / "screenshots"
@@ -1269,9 +1384,7 @@ def main():
 
     # SIGINT handler
     def on_sigint(signum, frame):
-        print("\nStopping...")
-        events.emit("status", state="stopping")
-        stop_event.set()
+        request_stop()          # a second Ctrl+C stops now
 
     signal.signal(signal.SIGINT, on_sigint)
 
@@ -1286,6 +1399,18 @@ def main():
         daemon=True,
     )
     worker.start()
+
+    alt_files = []
+    if extra_engines:
+        (output_dir / "alt").mkdir(exist_ok=True)
+    for extra, q in extra_engines:
+        f = open(output_dir / "alt" / f"{timestamp}.{extra.name}.txt", "a" if prefix_text is not None else "w",
+                 encoding="utf-8")
+        alt_files.append(f)
+        threading.Thread(target=alt_transcription_worker, args=(extra, q, f, session_data, lang_mode),
+                         daemon=True).start()
+    if extra_engines:
+        print(f"Also recognizing with: {', '.join(e.label for e, _ in extra_engines)}")
 
     # Start embed worker if diarization enabled
     if enable_diarization:
@@ -1388,8 +1513,25 @@ def main():
     frames_dir = project_dir / "frames" / timestamp
     frames_interval = args.auto_frames or 1.0
     frames_lock = threading.Lock()
+    screen_auto = [False]         # screen auto frames are on (the helper is told OFF while paused)
 
     video_halt = [None, None]     # the running video_frames_worker's stop event and thread
+
+    def helper_auto(on: bool):
+        """Tell the screenshot helper to take auto frames or to stop."""
+        try:
+            screenshot_proc.stdin.write(f"AUTO {frames_interval}\n" if on else "AUTO OFF\n")
+            screenshot_proc.stdin.flush()
+        except Exception as e:
+            print(f"[frames] helper command failed: {e}", file=sys.stderr)
+
+    def pause_frames(paused: bool):
+        """Pause holds the screen's auto frames too (a video file's frames follow its audio already)."""
+        if is_video or screenshot_proc is None:
+            return
+        with frames_lock:
+            if screen_auto[0]:
+                helper_auto(not paused)
 
     def set_auto_frames(on: bool, begin: float | None = None):
         global live_frames
@@ -1417,11 +1559,8 @@ def main():
             if on and live_frames is None:
                 live_frames = start_live_frames(frames_dir, session_data["start_time"],
                                                 level1=not args.no_frames_l1)
-            try:
-                screenshot_proc.stdin.write(f"AUTO {frames_interval}\n" if on else "AUTO OFF\n")
-                screenshot_proc.stdin.flush()
-            except Exception as e:
-                print(f"[frames] helper command failed: {e}", file=sys.stderr)
+            screen_auto[0] = on
+            helper_auto(on and not mic_muted.is_set())
         print(f"\r\033[K[frames] auto {'on' if on else 'off'}")
         events.emit("auto_frames", on=on, interval=frames_interval, dir=str(frames_dir.resolve()))
 
@@ -1481,6 +1620,7 @@ def main():
                         mic_muted.set()
                     else:
                         mic_muted.clear()
+                    pause_frames(cmd == "MUTE")
                     print(f"\r\033[K[{'file' if source_kind == 'file' else 'mic'}] "
                           f"{('paused' if source_kind == 'file' else 'muted') if cmd == 'MUTE' else 'live'}")
                     events.emit("muted", muted=cmd == "MUTE")
@@ -1494,9 +1634,8 @@ def main():
                         set_auto_stop(float(cmd.split()[1]))
                     except ValueError:
                         pass
-                elif cmd == "STOP":
-                    events.emit("status", state="stopping")
-                    stop_event.set()
+                elif cmd in ("STOP", "STOP NOW"):
+                    request_stop(now=cmd == "STOP NOW")
         threading.Thread(target=control_reader, daemon=True).start()
     what = {"mic": "default microphone", "app": f"app audio of {source_arg}",
             "app+mic": f"app audio of {source_arg} [Them] + default microphone [Me]",
@@ -1519,8 +1658,11 @@ def main():
         if player_proc is not None:
             player_proc.terminate()
         if video_halt[0] is not None:
-            # Let it take the frames up to where the audio got (it stops there by itself).
-            video_halt[1].join(timeout=300)
+            # Let it take the frames up to where the audio got (it stops there by itself),
+            # unless it's stop now.
+            deadline = time.monotonic() + 300
+            while video_halt[1].is_alive() and not abort_event.is_set() and time.monotonic() < deadline:
+                video_halt[1].join(timeout=0.2)
             video_halt[0].set()
         if app_proc is not None:
             app_proc.terminate()
@@ -1534,10 +1676,18 @@ def main():
         if stream is not None:
             stream.stop()
             stream.close()
-        events.emit("status", state="finalizing", detail="Transcribing remaining speech")
+        events.emit("status", state="finalizing",
+                    detail="Stopping now" if abort_event.is_set() else "Transcribing remaining speech")
         # Signal workers to finish (sentinel after all real items)
         transcribe_queue.put(None)
         transcribe_queue.join()
+        if alt_queues:
+            events.emit("status", state="finalizing", detail="Other engines are finishing")
+        for q in alt_queues:
+            q.put(None)
+            q.join()
+        for f in alt_files:
+            f.close()
         if enable_diarization:
             embed_queue.put(None)
             embed_queue.join()
@@ -1604,8 +1754,9 @@ def main():
         print(f"Transcript saved to: {output_path}")
         if source_kind == "file":
             # Where to pick up after an interrupted run: --start <position>
-            done = vad_pos >= len(file_audio) / SAMPLE_RATE - 0.05
-            pos = range_start + vad_pos
+            got = vad_pos if resume_at is None else min(vad_pos, resume_at)
+            done = got >= len(file_audio) / SAMPLE_RATE - 0.05
+            pos = range_start + got
             print(f"Processed {media_file.fmt_time(range_start)} - {media_file.fmt_time(pos)}"
                   f"{' (complete)' if done else f' (stopped early; resume with --start {pos:.1f})'}")
             events.emit("source_done", start=round(range_start, 2), position=round(pos, 2), complete=done)

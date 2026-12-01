@@ -4,7 +4,10 @@
 // ── State ──────────────────────────────────────────────────────────────────
 const st = {
   settings: {},
-  projects: [],
+  folders: [],            // project folders (the UI's "projects")
+  folder: null,           // the chosen one
+  allProjects: [],        // transcripts (the code's projects) of every folder: {name, sessions, folder}
+  projects: [],           // the chosen folder's
   project: null,
   sessions: [],
   sid: null,
@@ -82,6 +85,11 @@ function toast(text, level = 'info', ms = 4200, action = null) {
   el.innerHTML = (level === 'ok' ? '<svg viewBox="0 0 20 20" class="ico"><path d="M5 10.5l3 3 7-7"/></svg>' : '') + `<span>${esc(text)}</span>`
     + (action ? `<button class="toast-act">${esc(action.label)}</button>` : '');
   if (action) el.querySelector('.toast-act').onclick = () => { el.remove(); action.fn(); };
+  if (level === 'error') {     // a click closes it (long-lived ones would otherwise sit there)
+    el.title = 'Click to close';
+    el.style.cursor = 'pointer';
+    el.addEventListener('click', e => { if (!e.target.closest('.toast-act')) el.remove(); });
+  }
   $('#toasts').appendChild(el);
   setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, ms);
 }
@@ -134,7 +142,9 @@ function relTime(iso) {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + fmtClock(d);
 }
 // Speakers: numbers from diarization, or "Me" / "Them" (app+mic recordings: microphone / the app)
-const speakerColor = n => n === 'Me' ? 'var(--s4)' : n === 'Them' ? 'var(--s2)' : `var(--s${((n - 1) % 8) + 1})`;
+// Speaker N, Me / Them, or a name from an imported transcript (a stable colour per name)
+const nameHue = n => [...String(n)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % 8 + 1;
+const speakerColor = n => n === 'Me' ? 'var(--s4)' : n === 'Them' ? 'var(--s2)' : typeof n === 'string' ? `var(--s${nameHue(n)})` : `var(--s${((n - 1) % 8) + 1})`;
 const speakerName = n => typeof n === 'string' ? n : `Speaker ${n}`;
 
 function md(text) {
@@ -149,8 +159,18 @@ function md(text) {
   const lines = s.split('\n');
   let html = '', list = null;
   const close = () => { if (list) { html += `</${list}>`; list = null; } };
+  let table = null;     // rows of a | pipe | table |
+  const flushTable = () => {
+    if (!table) return;
+    const cells = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => inline(c.trim()));
+    const rows = table.filter(r => !/^\s*\|?\s*:?-{2,}/.test(r));
+    html += `<table><thead><tr>${cells(rows[0]).map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.slice(1).map(r => `<tr>${cells(r).map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+    table = null;
+  };
   for (const line of lines) {
     let m;
+    if (line.trim().startsWith('|')) { close(); (table = table || []).push(line); continue; }
+    flushTable();
     if ((m = /^\u0000(\d+)\u0000$/.exec(line.trim()))) { close(); html += `<pre><code>${blocks[+m[1]]}</code></pre>`; continue; }
     if ((m = /^(#{1,4})\s+(.*)$/.exec(line))) { close(); html += `<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`; continue; }
     if ((m = /^\s*[-*•]\s+(.*)$/.exec(line))) { if (list !== 'ul') { close(); html += '<ul>'; list = 'ul'; } html += `<li>${inline(m[1])}</li>`; continue; }
@@ -159,6 +179,7 @@ function md(text) {
     close();
     html += `<p>${inline(line)}</p>`;
   }
+  flushTable();
   close();
   return html.replace(/\u0000(\d+)\u0000/g, (_, i) => `<pre><code>${blocks[+i]}</code></pre>`);
 }
@@ -190,8 +211,9 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { closeMenus(); closeModal(); closeLightbox(); }
 });
 
-function openModal(html, onMount) {
+function openModal(html, onMount, wide = false) {
   $('#modalBody').innerHTML = html;
+  $('#modalBody').classList.toggle('wide', !!wide);
   $('#modal').classList.remove('hidden');
   if (onMount) onMount($('#modalBody'));
 }
@@ -199,14 +221,66 @@ function closeModal() { $('#modal').classList.add('hidden'); }
 $('#modal').addEventListener('mousedown', e => { if (e.target.id === 'modal') closeModal(); });
 
 // ── Projects & sessions ────────────────────────────────────────────────────
+// A project (folder) holds transcripts; the code still calls a transcript a "project".
+const folderOf = name => (st.allProjects.find(p => p.name === name) || {}).folder;
+const folderById = id => st.folders.find(f => f.id === id);
+
 async function loadProjects() {
-  st.projects = await api('GET', '/api/projects');
+  [st.folders, st.allProjects] = await Promise.all([api('GET', '/api/folders'), api('GET', '/api/projects')]);
   if (!st.project) {
-    const last = st.settings.last_project, want = new URLSearchParams(location.search).get('project');
-    st.project = (want && st.projects.some(p => p.name === want) && want) || (st.recorder.active && st.recorder.project) ||
-      (st.projects.find(p => p.name === last) || st.projects[0] || {}).name || null;
+    const qs = new URLSearchParams(location.search);
+    const want = qs.get('project'), wantFolder = qs.get('folder');
+    const has = n => n && st.allProjects.some(p => p.name === n);
+    if (wantFolder && folderById(wantFolder)) st.folder = wantFolder;
+    else if (has(want)) st.folder = folderOf(want);
+    else if (recActive() && has(st.recorder.project)) st.folder = folderOf(st.recorder.project);
+    else st.folder = folderById(st.settings.last_folder) ? st.settings.last_folder : (st.folders[0] || {}).id;
+    const mine = st.allProjects.filter(p => p.folder === st.folder);
+    const last = st.settings.last_project;
+    st.project = (has(want) && folderOf(want) === st.folder && want)
+      || (recActive() && folderOf(st.recorder.project) === st.folder && st.recorder.project)
+      || (mine.find(p => p.name === last) || mine[0] || {}).name || null;
   }
+  if (!folderById(st.folder)) st.folder = (st.folders[0] || {}).id;
+  st.projects = st.allProjects.filter(p => p.folder === st.folder);
+  renderFolderMenu();
   renderProjectMenu();
+}
+
+function renderFolderMenu() {
+  const m = $('#folderMenu');
+  m.innerHTML = `<a class="mi" href="/projects${st.folder ? `?folder=${encodeURIComponent(st.folder)}` : ''}"><span class="tick">${ICON.edit}</span><span class="mi-main"><div class="mi-title">Manage projects…</div></span><span class="mi-right">knowledge, facts</span></a><div class="sep"></div>`
+    + '<div class="group">Projects</div>' + st.folders.map(f => {
+      const n = st.allProjects.filter(p => p.folder === f.id).length;
+      return `<button class="mi ${f.id === st.folder ? 'on' : ''}" data-f="${esc(f.id)}">
+      <span class="tick">${f.id === st.folder ? '✓' : ''}</span>
+      <span class="mi-main"><div class="mi-title">${esc(f.name)}</div><div class="mi-path" data-no-i18n title="${esc(f.path)}">${esc(f.path)}</div></span>
+      <span class="mi-right">${n} transcript${n === 1 ? '' : 's'}</span>
+    </button>`;
+    }).join('') + `<div class="sep"></div><a class="mi" href="/projects?new=1"><span class="tick">+</span><span class="mi-main"><div class="mi-title">New project…</div></span></a>`;
+  const f = folderById(st.folder);
+  $('#folderName').textContent = f ? f.name : '-';
+  $('#manageBtn').href = `/manage${st.folder ? `?folder=${encodeURIComponent(st.folder)}` : ''}`;
+}
+$('#folderMenu').addEventListener('click', e => {
+  const b = e.target.closest('.mi[data-f]'); if (!b) return;
+  closeMenus();
+  selectFolder(b.dataset.f).catch(fail);
+});
+$('#folderBtn').onclick = e => { renderFolderMenu(); openMenu($('#folderMenu'), e.currentTarget); };
+
+async function selectFolder(id) {
+  if (id === st.folder) return;
+  st.folder = id;
+  st.projects = st.allProjects.filter(p => p.folder === id);
+  api('POST', '/api/settings', { last_folder: id }).then(r => { st.settings = r; }).catch(() => {});
+  renderFolderMenu();
+  if (recActive() && folderOf(st.recorder.project) !== id) toast('Recording continues in the background.');
+  const liveHere = recActive() && folderOf(st.recorder.project) === id && st.recorder.project;
+  const last = st.settings.last_project;
+  const name = liveHere || (st.projects.find(p => p.name === last) || st.projects[0] || {}).name || null;
+  renderProjectMenu();
+  await selectProject(name);
 }
 
 async function selectProject(name, { keepSession = false } = {}) {
@@ -245,6 +319,7 @@ async function selectSession(sid, { quiet = false } = {}) {
   renderAll();
   loadChat();
   loadFrames();
+  loadInsights();
 }
 
 async function reloadSession() {
@@ -261,13 +336,13 @@ async function reloadSession() {
 
 function renderProjectMenu() {
   const m = $('#projectMenu');
-  m.innerHTML = `<a class="mi" href="/manage"><span class="tick">${ICON.edit}</span><span class="mi-main"><div class="mi-title">Manage…</div></span><span class="mi-right">rename, delete</span></a><div class="sep"></div>`
-    + '<div class="group">Projects</div>' + st.projects.map(p => `
+  m.innerHTML = `<a class="mi" href="/manage${st.folder ? `?folder=${encodeURIComponent(st.folder)}` : ''}"><span class="tick">${ICON.edit}</span><span class="mi-main"><div class="mi-title">Manage…</div></span><span class="mi-right">rename, delete</span></a><div class="sep"></div>`
+    + '<div class="group">Transcripts</div>' + (st.projects.length ? '' : '<div class="mi"><span class="mi-main"><div class="mi-sub">No transcripts in this project yet</div></span></div>') + st.projects.map(p => `
     <button class="mi ${p.name === st.project ? 'on' : ''}" data-p="${esc(p.name)}">
       <span class="tick">${p.name === st.project ? '✓' : ''}</span>
       <span class="mi-main"><div class="mi-title">${esc(p.name)}</div></span>
       <span class="mi-right">${p.sessions} session${p.sessions === 1 ? '' : 's'}</span>
-    </button>`).join('') + '<div class="sep"></div><button class="mi" data-new="1"><span class="tick">+</span><span class="mi-main"><div class="mi-title">New project…</div></span></button>';
+    </button>`).join('') + '<div class="sep"></div><button class="mi" data-new="1"><span class="tick">+</span><span class="mi-main"><div class="mi-title">New transcript…</div></span></button>';
   $('#projectName').textContent = st.project || 'Choose…';
 }
 $('#projectMenu').addEventListener('click', e => {
@@ -278,31 +353,34 @@ $('#projectMenu').addEventListener('click', e => {
   selectProject(b.dataset.p).catch(fail);
 });
 
-// A project renamed or deleted on the Manage page (maybe in another window)
+// A transcript renamed or deleted on the Manage page, or project folders changed (maybe in another window)
 async function onProjectsChanged(m) {
   const renamed = m.renamed && m.renamed[st.project];
-  try { st.projects = await api('GET', '/api/projects'); } catch (_) { return; }
+  const keep = st.project;
+  try { await loadProjects(); } catch (_) { return; }
   if (renamed) { st.project = renamed; await selectProject(renamed, { keepSession: !!st.sid }).catch(fail); if (st.sid) reloadSession(); }
-  else if (m.deleted && m.deleted === st.project) await selectProject((st.projects[0] || {}).name || null).catch(fail);
+  else if ((m.deleted && m.deleted === keep) || (keep && folderOf(keep) !== st.folder))
+    await selectProject((st.projects[0] || {}).name || null).catch(fail);
   renderProjectMenu();
 }
 
 function newProjectDialog() {
+  const f = folderById(st.folder) || { name: 'Default', transcripts: 'projects' };
   openModal(`
-    <div class="modal-head"><h2>New project</h2><p>Each project keeps its own transcripts, screenshots and documents in <code>projects/&lt;name&gt;/</code>.</p></div>
+    <div class="modal-head"><h2>New transcript</h2><p>In the project <b>${esc(f.name)}</b>. Each transcript keeps its own sessions, screenshots and documents in <code>${esc(f.transcripts || '')}/&lt;name&gt;/</code>, and starts with the project's notes.</p></div>
     <div class="modal-body"><div class="frow"><label for="npName">Name</label><input class="field" id="npName" placeholder="e.g. acme-discovery" autofocus></div></div>
-    <div class="modal-foot"><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="npCreate">Create project</button></div>`,
+    <div class="modal-foot"><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="npCreate">Create transcript</button></div>`,
   root => {
     const inp = $('#npName', root); inp.focus();
     const go = async () => {
       const name = inp.value.trim().replace(/\s+/g, '-');
       if (!name) return;
       try {
-        await api('POST', '/api/projects', { name });
+        await api('POST', '/api/projects', { name, folder: st.folder });
         closeModal();
         await loadProjects();
         await selectProject(name);
-        toast(`Project “${name}” created`, 'ok');
+        toast(`Transcript “${name}” created`, 'ok');
       } catch (e) { fail(e); }
     };
     $('#npCreate', root).onclick = go;
@@ -364,6 +442,8 @@ function renderControlStrip() {
         ${sourceControl(s)}
         <div class="opt"><span class="opt-label">Engine</span>
           <select class="field" id="engSel" title="Speech recognition model">${Object.entries(ENGINES).map(([v]) => `<option value="${v}" ${(s.engine || 'whisper') === v ? 'selected' : ''}>${esc(engineLabel(v))}</option>`).join('')}</select></div>
+        <div class="opt" title="Also recognize the same speech with other engines: Beautify compares them and keeps the better wording. Slower, needs more memory."><span class="opt-label">Also</span>
+          <div class="seg also-seg" id="alsoSeg">${Object.keys(ENGINES).filter(v => v !== (s.engine || 'whisper')).map(v => `<button data-v="${v}" class="${extraEngines(s).includes(v) ? 'on' : ''}" ${engineBlocksLang(v, s.lang) ? `disabled title="${ENGINES[v].name} recognizes Russian only"` : `title="Also recognize with ${esc(engineLabel(v))}"`}>+ ${ENGINES[v].tiny}</button>`).join('')}</div></div>
         <div class="opt"><span class="opt-label">Language</span>
           <div class="seg" id="langSeg">${['auto', 'en', 'ru'].map(l => `<button data-v="${l}" class="${(s.lang || 'auto') === l ? 'on' : ''}" ${engineBlocksLang(s.engine, l) ? `disabled title="${ENGINES.gigaam.name} recognizes Russian only"` : ''}>${l === 'auto' ? 'Auto' : l.toUpperCase()}</button>`).join('')}</div></div>
         <div class="opt"><span class="opt-label">Speakers</span>
@@ -382,6 +462,11 @@ function renderControlStrip() {
       if (engineBlocksLang(st.settings.engine, st.settings.lang)) st.settings.lang = 'ru';
       renderControl();
     };
+    $$('#alsoSeg button').forEach(b => b.onclick = () => {
+      const cur = extraEngines(st.settings), v = b.dataset.v;
+      st.settings.extra_engines = (cur.includes(v) ? cur.filter(x => x !== v) : [...cur, v]).join(',');
+      renderControl();
+    });
     $('#spkSel').onchange = e => { st.settings.speakers = e.target.value; };
     if (!isFile) {
       $('#minInp').onchange = e => { st.settings.minutes = +e.target.value || 180; };
@@ -418,9 +503,11 @@ function renderControlStrip() {
   if (r.state === 'stopping' || r.state === 'finalizing') {
     el.innerHTML = `
       <button class="stop-btn busy" disabled><span class="spin-w dark"></span>Stopping…</button>
-      <div><div class="state-title">${r.state === 'stopping' ? 'Finishing the last phrase' : 'Finalizing session'}</div>
+      ${r.stop_now ? '' : `<button class="ghost-btn" id="stopNowBtn" title="Don't wait for the phrases still queued, the rest of the frames and their text: keep what is transcribed so far and save">Stop now</button>`}
+      <div><div class="state-title">${r.stop_now ? 'Stopping now' : r.state === 'stopping' ? 'Finishing the last phrase' : 'Finalizing session'}</div>
         <div class="state-sub">${esc(r.detail || 'Transcribing the remaining speech')}${r.diarization ? ' · then speakers are assigned' : ''}</div></div>
       <div class="spacer"></div><div class="state-sub">${esc(r.project)} · ${esc(sidLabel(r.sid))}</div>`;
+    if ($('#stopNowBtn')) $('#stopNowBtn').onclick = stopNow;
     return;
   }
   // listening
@@ -434,6 +521,7 @@ function renderControlStrip() {
     ${pauseControl(st.pipeline.pause || s.pause || 1.5)}
     ${isFile ? '' : minutesControl(r.minutes || s.minutes || 180)}
     ${r.engine && r.engine !== 'whisper' ? `<span class="chip" title="Speech recognition engine">${esc(ENGINES[r.engine]?.short || r.engine)}</span>` : ''}
+    ${(r.extra_engines || []).length ? `<span class="chip" title="Also recognized by these engines, for Beautify to compare">+${esc(r.extra_engines.map(x => ENGINES[x]?.short || x).join(' +'))}</span>` : ''}
     ${r.lang ? `<span class="chip" title="Detected language">${esc(r.lang.toUpperCase())}</span>` : ''}
     ${r.diarization ? '<span class="chip" title="Speaker diarization runs after the session">SPEAKERS</span>' : ''}
     ${sourceChip(r)}
@@ -894,10 +982,13 @@ requestAnimationFrame(drawMeter);
 
 // Speech recognition engines (main.py --engine)
 const ENGINES = {
-  whisper: { name: 'Whisper turbo', short: 'WHISPER' },
-  gigaam: { name: 'GigaAM v3 (RU)', short: 'GIGAAM', ruOnly: true },
-  parakeet: { name: 'Parakeet v3 (RU+EN)', short: 'PARAKEET' },
+  whisper: { name: 'Whisper turbo', short: 'WHISPER', tiny: 'Whisper' },
+  gigaam: { name: 'GigaAM v3 (RU)', short: 'GIGAAM', tiny: 'GigaAM', ruOnly: true },
+  parakeet: { name: 'Parakeet v3 (RU+EN)', short: 'PARAKEET', tiny: 'Parakeet' },
 };
+// Engines run alongside the main one (settings.extra_engines, a comma list), for Beautify to compare
+const extraEngines = s => String(s.extra_engines || '').split(',').map(x => x.trim())
+  .filter(x => ENGINES[x] && x !== (s.engine || 'whisper') && !engineBlocksLang(x, s.lang));
 // Not downloaded yet (the app can ship without models): say so next to the engine.
 const fmtMB = mb => mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${Math.round(mb)} MB`;
 const engineLabel = v => {
@@ -933,7 +1024,7 @@ async function startRecording() {
     if (kind === 'video-rt') unlockPlayer();      // still inside the click: allow playback with sound later
     const app = ((audioSrc.apps && audioSrc.apps.apps) || []).find(a => a.bundle === s.source_app);
     await api('POST', '/api/record/start', {
-      project: st.project, engine, lang: s.lang || 'auto', speakers: s.speakers || 'auto',
+      project: st.project, engine, extra_engines: extraEngines(s).join(','), lang: s.lang || 'auto', speakers: s.speakers || 'auto',
       minutes: s.minutes || 180, pause: s.pause || 1.5, save_audio: !isFileKind(kind) && !!s.save_audio,
       auto_frames: kind !== 'file' && !!s.auto_frames,
       continue_sid: !isFileKind(kind) && st.sid && st.session && !st.session.live ? st.sid : '',
@@ -968,6 +1059,12 @@ async function stopRecording() {
   st.recorder = { ...st.recorder, state: 'stopping', detail: 'Stopping' };
   renderControl();
   try { await api('POST', '/api/record/stop'); } catch (e) { fail(e); }
+}
+async function stopNow() {
+  if (!['stopping', 'finalizing'].includes(st.recorder.state)) return;
+  st.recorder = { ...st.recorder, stop_now: true, state: 'finalizing', detail: 'Stopping now' };
+  renderControl();
+  try { await api('POST', '/api/record/stop', { now: true }); } catch (e) { fail(e); }
 }
 async function toggleMute() {
   const muted = !st.recorder.muted;
@@ -1615,11 +1712,17 @@ function openBeautifyMenu(anchor) {
     <button class="mi" data-mode="update" ${latest ? '' : 'disabled style="opacity:.5"'}><span class="mi-main"><div class="mi-title">Update with new material</div><div class="mi-sub">Extends v${latest ? latest.v : '-'} with new speech and screenshots · fastest</div></span></button>
     <button class="mi" data-mode="full"><span class="mi-main"><div class="mi-title">Full rebuild</div><div class="mi-sub">Regenerates the whole document from the transcript</div></span></button>
     <button class="mi" data-mode="final" ${finished ? '' : 'disabled style="opacity:.5"'}><span class="mi-main"><div class="mi-title">Final version</div><div class="mi-sub">${finished ? 'Definitive document with every speaker identified; also saved to docs/' : 'Available after the recording stops (runs automatically)'}</div></span></button>
-    <button class="mi" data-prompts="1"><span class="mi-main"><div class="mi-title">Edit prompt(s)…</div><div class="mi-sub">What Beautify asks the model to do, for this project only</div></span></button>
+    <div class="sep"></div>
+    <button class="mi" data-insight="summary" ${st.sid ? '' : 'disabled style="opacity:.5"'}><span class="mi-main"><div class="mi-title">Generate only summary</div><div class="mi-sub">A short summary of the session, without the full document · Summary tab</div></span></button>
+    <button class="mi" data-insight="facts" ${st.sid ? '' : 'disabled style="opacity:.5"'}><span class="mi-main"><div class="mi-title">Extract facts</div><div class="mi-sub">Who said what, when and in what context · Facts tab, and the project's knowledge</div></span></button>
+    <div class="sep"></div>
+    <button class="mi" data-prompts="1"><span class="mi-main"><div class="mi-title">Edit prompt(s)…</div><div class="mi-sub">Beautify (this transcript), Facts and Summary (its project)</div></span></button>
     <button class="mi mi-ai" data-ai="1"><span class="mi-main"><div class="mi-title">AI: ${esc(st.ai ? st.ai.label : '-')}</div><div class="mi-sub">Change the provider (Claude Code, Gemini, OpenAI, …), API key, model</div></span></button>`;
   m.onclick = e => {
     if (e.target.closest('.mi[data-ai]')) { closeMenus(); openAiSetup(); return; }
     if (e.target.closest('.mi[data-prompts]')) { closeMenus(); window.open(`/prompts?project=${encodeURIComponent(st.project)}`, 'ushi-prompts'); return; }
+    const ins = e.target.closest('.mi[data-insight]');
+    if (ins && !ins.disabled) { closeMenus(); if (!(st.ai && st.ai.ready)) { openAiSetup(); return; } runInsight(ins.dataset.insight); return; }
     const b = e.target.closest('.mi[data-mode]'); if (!b || b.disabled) return;
     closeMenus();
     if (!(st.ai && st.ai.ready)) { openAiSetup(); return; }   // the menu opens without AI too: Edit prompt(s)
@@ -1757,6 +1860,247 @@ function renderDoc() {
   const src = `${sel.url}?v=${encodeURIComponent(sel.finished || sel.v)}`;
   if (frame.getAttribute('src') !== src) frame.setAttribute('src', src);
 }
+
+// ── Summary / Facts of a session (knowledge.py) ─────────────────────────────
+const INS = { summary: { label: 'Summary', run: 'Generate only summary', verb: 'Summarizing' },
+  facts: { label: 'Facts', run: 'Extract facts', verb: 'Extracting facts' } };
+st.insights = { insights: {}, jobs: {}, knowledge_file: '' };
+st.insightText = { summary: null, facts: null };
+st.factFilter = { q: '', speaker: '', tag: '' };
+const insUrl = kind => `${sessUrl()}/insights${kind ? `/${kind}` : ''}`;
+const insJob = kind => (st.insights.jobs || {})[kind];
+const insRunning = kind => !!(insJob(kind) && insJob(kind).status === 'running');
+
+async function loadInsights() {
+  st.insights = { insights: {}, jobs: {}, knowledge_file: '' };
+  st.insightText = { summary: null, facts: null };
+  if (!st.project || !st.sid) { renderInsightTabs(); return; }
+  const at = key(st.project, st.sid);
+  try {
+    const d = await api('GET', insUrl());
+    if (at !== key(st.project, st.sid)) return;
+    st.insights = d;
+  } catch (_) { /* no insights */ }
+  renderInsightTabs();
+  if (st.tab === 'summary' || st.tab === 'facts') renderInsight(st.tab);
+}
+
+function renderInsightTabs() {
+  for (const kind of ['summary', 'facts']) {
+    const has = !!(st.insights.insights || {})[kind] || !!insJob(kind);
+    $(kind === 'summary' ? '#tabSummary' : '#tabFacts').classList.toggle('hidden', !has);
+    if (!has && st.tab === kind) switchTab('live');
+  }
+  const f = (st.insights.insights || {}).facts;
+  $('#factsCount').textContent = f && f.count ? f.count : '';
+  $('#summaryDot').classList.toggle('hidden', !(insRunning('summary') || insRunning('facts')));
+}
+
+async function runInsight(kind) {
+  try {
+    const job = await api('POST', insUrl(kind));
+    st.insights.jobs = { ...(st.insights.jobs || {}), [kind]: job };
+    renderInsightTabs();
+    switchTab(kind);
+  } catch (e) { fail(e); }
+}
+
+function onInsight(m) {
+  if (m.project !== st.project || m.sid !== st.sid) {
+    if (m.job && m.job.status === 'done') toast(`${INS[m.kind].label} ready · ${m.project} · ${sidLabel(m.sid)}`, 'ok');
+    return;
+  }
+  const prev = insJob(m.kind);
+  st.insights.jobs = { ...(st.insights.jobs || {}), [m.kind]: m.job };
+  if (m.job && m.job.status !== 'running' && (!prev || prev.status === 'running')) {
+    if (m.job.status === 'done') toast(`${INS[m.kind].label} ready`, 'ok');
+    else if (m.job.status === 'failed') toast(`${INS[m.kind].run} failed: ${m.job.error || ''}`, 'error', 8000);
+    st.insightText[m.kind] = null;
+    loadInsights();
+    return;
+  }
+  if (!m.job) { st.insightText[m.kind] = null; loadInsights(); return; }
+  renderInsightTabs();
+  if (st.tab === m.kind) renderInsight(m.kind);
+}
+
+function insToolbar(kind) {
+  const info = (st.insights.insights || {})[kind];
+  const running = insRunning(kind);
+  const meta = info ? `<div class="ins-meta">${info.at ? `<span>${esc(info.at)}</span>` : ''}${info.model ? `<span>${esc(info.model)}</span>` : ''}
+      ${kind === 'facts' && info.count != null ? `<span><b>${info.count}</b> facts</span>` : ''}
+      ${info.edited ? '<span>edited by hand</span>' : ''}
+      ${info.stale && !info.edited ? '<span class="stale" title="New speech or a new Beautified version since it was made">out of date</span>' : ''}
+      ${kind === 'facts' && st.insights.knowledge_file ? `<span title="Every Beautify in this project reads it">in the project knowledge: <span class="mono" data-no-i18n>${esc(st.insights.knowledge_file)}</span></span>` : ''}</div>` : '';
+  const filters = kind === 'facts' && info ? `<div class="facts-filters"><input class="field" id="factQ" type="search" placeholder="Search facts" value="${esc(st.factFilter.q)}"></div>` : '';
+  return `${meta}${filters}<div class="spacer"></div>
+    ${info && !running ? `<button class="ghost-btn small" data-ins-edit="${kind}" title="Edit the Markdown">${ICON.edit || ''}Edit</button>` : ''}
+    ${info && info.url ? `<button class="ghost-btn small" data-ins-open="${kind}" title="Show the file in its folder">${ICON.open}Open</button>` : ''}
+    ${info && !running ? `<button class="ghost-btn small" data-ins-del="${kind}" title="Delete it">${ICON.x}</button>` : ''}
+    <button class="ghost-btn small" data-ins-run="${kind}" ${running ? 'disabled' : ''}>${ICON.sparkle}${info ? (kind === 'facts' ? 'Re-extract' : 'Regenerate') : INS[kind].run}</button>`;
+}
+
+async function renderInsight(kind) {
+  const tb = $(kind === 'summary' ? '#sumToolbar' : '#factsToolbar');
+  const body = $(kind === 'summary' ? '#sumBody' : '#factsBody');
+  const info = (st.insights.insights || {})[kind];
+  const job = insJob(kind);
+  const searchFocused = document.activeElement && document.activeElement.id === 'factQ';
+  tb.innerHTML = insToolbar(kind);
+  const q = $('#factQ');
+  if (q) {
+    q.oninput = () => { st.factFilter.q = q.value; renderFactsBody(); };
+    if (searchFocused) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+  }
+  let head = '';
+  if (job && job.status === 'running') {
+    head = `<div class="ins-run"><span class="spinner"></span><div><b>${INS[kind].verb}…</b> <span class="mono">${esc(job.step || '')}</span><div class="ins-meta">${fmtDur(Date.now() / 1000 - job.started)} · it reads the Beautified document when there is one, else the transcript</div></div></div>`;
+  } else if (job && job.status === 'failed') {
+    head = `<div class="ins-run bad"><div><b>${INS[kind].run} failed</b><div class="ins-meta">${esc(job.error || '')}</div></div></div>`;
+  }
+  if (!info) { body.innerHTML = head || `<div class="ins-empty">Nothing yet: ${esc(INS[kind].run)} from the Beautify menu.</div>`; return; }
+  if (st.insightText[kind] == null) {
+    body.innerHTML = head + '<div class="ins-empty"><span class="spinner"></span></div>';
+    const at = key(st.project, st.sid);
+    try {
+      const d = await api('GET', insUrl(kind));
+      if (at !== key(st.project, st.sid)) return;
+      st.insightText[kind] = d.text;
+    } catch (e) { fail(e); return; }
+  }
+  body.dataset.head = head;
+  if (kind === 'summary') body.innerHTML = head + `<div class="md">${md(st.insightText.summary)}</div>`;
+  else renderFactsBody();
+}
+
+// A fact sheet (knowledge.FACTS_PROMPT): front matter, Overview, "## N. Topic", "### [F01] Title" with
+// "- **Field:** value" lines, Open items. Anything else is shown as Markdown.
+function parseFacts(text) {
+  const out = { title: '', date: '', people: [], overview: '', topics: [], rest: '' };
+  let body = text;
+  const fm = /^---\n([\s\S]*?)\n---\n?/.exec(text);
+  if (fm) {
+    body = text.slice(fm[0].length);
+    const y = fm[1];
+    out.title = ((/^title:\s*"?(.*?)"?\s*$/m.exec(y) || [])[1]) || '';
+    out.date = ((/^date:\s*"?(.*?)"?\s*$/m.exec(y) || [])[1]) || '';
+    const re = /-\s*name:\s*"?([^"\n]+)"?\s*\n(?:\s+org:\s*"?([^"\n]*)"?\s*\n)?(?:\s+role:\s*"?([^"\n]*)"?)?/g;
+    let m; while ((m = re.exec(y))) out.people.push({ name: m[1].trim(), org: (m[2] || '').trim(), role: (m[3] || '').trim() });
+  }
+  const lines = body.split('\n');
+  let sec = null, topic = null, fact = null, field = null;
+  const rest = [];
+  const push = () => { fact = null; field = null; };
+  for (const line of lines) {
+    let m;
+    if ((m = /^# (.+)$/.exec(line))) { if (!out.title) out.title = m[1].trim(); continue; }
+    if ((m = /^## (.+)$/.exec(line))) {
+      push();
+      const h = m[1].trim();
+      if (/^overview$/i.test(h)) { sec = 'overview'; continue; }
+      if (/^\d+[.)]?\s/.test(h)) { sec = 'topic'; topic = { title: h.replace(/^\d+[.)]?\s*/, ''), facts: [] }; out.topics.push(topic); continue; }
+      sec = 'rest'; rest.push(line); continue;
+    }
+    if (sec === 'overview') { out.overview += line + '\n'; continue; }
+    if ((m = /^### \[(F\d+)\]\s*(.*)$/.exec(line))) {
+      if (!topic) { topic = { title: '', facts: [] }; out.topics.push(topic); }
+      fact = { id: m[1], title: m[2].trim(), f: {} }; topic.facts.push(fact); field = null; sec = 'topic'; continue;
+    }
+    if (fact && (m = /^\s*-\s+\*\*([^*:]+?):?\*\*:?\s*(.*)$/.exec(line))) {
+      let name = m[1].trim().toLowerCase();
+      if (/^context/.test(name)) name = 'context';
+      else if (/^(statement|input)/.test(name)) name = 'statement';
+      else if (/^(key )?quote/.test(name)) name = 'quote';
+      field = name; fact.f[name] = m[2].trim(); continue;
+    }
+    if (fact && field && line.trim() && !/^---\s*$/.test(line)) { fact.f[field] += ' ' + line.trim(); continue; }
+    if (sec === 'rest' || (!fact && sec !== 'topic')) rest.push(line);
+  }
+  out.rest = rest.join('\n');
+  return out;
+}
+
+const inlineMd = t => md(t || '').replace(/^<p>/, '').replace(/<\/p>$/, '');
+const speakerOf = f => (f.f.speaker || '').replace(/\s*\(.*$/, '').trim();
+
+function renderFactsBody() {
+  const body = $('#factsBody');
+  const text = st.insightText.facts || '';
+  const d = parseFacts(text);
+  const all = d.topics.flatMap(t => t.facts);
+  const head = body.dataset.head || '';
+  if (!all.length) { body.innerHTML = head + `<div class="md">${md(text)}</div>`; return; }
+  const ff = st.factFilter, q = ff.q.trim().toLowerCase();
+  const match = f => (!ff.speaker || (f.f.speaker || '').includes(ff.speaker))
+    && (!ff.tag || (f.f.tags || '').includes(`#${ff.tag}`))
+    && (!q || `${f.id} ${f.title} ${Object.values(f.f).join(' ')}`.toLowerCase().includes(q));
+  const speakers = [...new Set(all.map(speakerOf).filter(Boolean))];
+  const people = d.people.length ? d.people : speakers.map(n => ({ name: n }));
+  const shown = all.filter(match).length;
+  const factHtml = f => {
+    const who = f.f.speaker || '';
+    const tags = (f.f.tags || '').match(/#[a-z]+\/[a-z0-9][a-z0-9._-]*/g) || [];
+    return `<article class="fact" style="--sc:${speakerColor(speakerOf(f) || '?')}">
+      <div class="fact-head"><span class="fid">${esc(f.id)}</span><b>${inlineMd(f.title)}</b></div>
+      <div class="fact-meta">${who ? `<span class="who">${esc(who)}</span>` : ''}${f.f.timestamp ? `<span>${inlineMd(f.f.timestamp.replace(/`/g, ''))}</span>` : ''}</div>
+      ${f.f.context ? `<div class="fact-ctx"><span class="lbl">Context</span>${inlineMd(f.f.context)}</div>` : ''}
+      ${f.f.statement ? `<p class="fact-stmt">${inlineMd(f.f.statement)}</p>` : ''}
+      ${f.f.quote ? `<div class="fact-q">${inlineMd(f.f.quote.replace(/^\*+|\*+$/g, ''))}</div>` : ''}
+      ${tags.length ? `<div class="fact-tags">${tags.map(t => `<span class="ftg ${t.startsWith('#type/') ? 'type' : ''} ${ff.tag === t.slice(1) ? 'on' : ''}" data-tag="${esc(t.slice(1))}" title="Show only the facts with this tag">${esc(t)}</span>`).join('')}</div>` : ''}
+    </article>`;
+  };
+  body.innerHTML = head + `
+    <div class="facts-head"><h1>${esc(d.title)}</h1><div class="sub">${esc(d.date)}${d.date ? ' · ' : ''}${all.length} facts${shown !== all.length ? ` · <b>${shown}</b> shown` : ''}
+      ${ff.tag ? ` · tag <b>#${esc(ff.tag)}</b>` : ''}${ff.speaker ? ` · <b>${esc(ff.speaker)}</b>` : ''}${ff.tag || ff.speaker || q ? ' · <button class="link-btn" data-fclear>show all</button>' : ''}</div></div>
+    <div class="facts-people">${people.map(p => `<span class="chip-p ${ff.speaker === p.name ? 'on' : ''}" data-person="${esc(p.name)}" title="${esc([p.role, p.org].filter(x => x && x !== 'unknown').join(', ') || 'Show only what they said')}" data-no-i18n>${esc(p.name)}</span>`).join('')}</div>
+    ${d.overview.trim() && !ff.tag && !ff.speaker && !q ? `<div class="facts-overview md">${md(d.overview)}</div>` : ''}
+    ${d.topics.map(t => { const fs = t.facts.filter(match); return fs.length ? `${t.title ? `<div class="facts-topic">${inlineMd(t.title)}</div>` : ''}${fs.map(factHtml).join('')}` : ''; }).join('')}
+    ${d.rest.trim() && !ff.tag && !ff.speaker && !q ? `<div class="md">${md(d.rest)}</div>` : ''}`;
+}
+
+['#factsBody', '#sumBody'].forEach(sel => $(sel).addEventListener('click', e => {
+  const ts = e.target.closest('.ts-link'); if (ts) { jumpToTime(ts.dataset.ts); return; }
+  const tag = e.target.closest('[data-tag]');
+  if (tag) { st.factFilter.tag = st.factFilter.tag === tag.dataset.tag ? '' : tag.dataset.tag; renderFactsBody(); return; }
+  const p = e.target.closest('[data-person]');
+  if (p) { st.factFilter.speaker = st.factFilter.speaker === p.dataset.person ? '' : p.dataset.person; renderFactsBody(); return; }
+  if (e.target.closest('[data-fclear]')) { st.factFilter = { q: '', speaker: '', tag: '' }; renderInsight('facts'); }
+}));
+['#factsToolbar', '#sumToolbar'].forEach(sel => $(sel).addEventListener('click', async e => {
+  const b = e.target.closest('[data-ins-run],[data-ins-edit],[data-ins-open],[data-ins-del]'); if (!b) return;
+  const kind = b.dataset.insRun || b.dataset.insEdit || b.dataset.insOpen || b.dataset.insDel;
+  if (b.dataset.insRun) { if (!(st.ai && st.ai.ready)) { openAiSetup(); return; } runInsight(kind); }
+  else if (b.dataset.insOpen) api('POST', '/api/reveal', { url: st.insights.insights[kind].url }).catch(fail);
+  else if (b.dataset.insEdit) editInsight(kind);
+  else if (b.dataset.insDel) {
+    openModal(`<div class="modal-head"><h2>Delete the ${INS[kind].label.toLowerCase()}?</h2><p>${kind === 'facts' ? 'Its facts also leave the project knowledge.' : 'You can generate it again.'}</p></div>
+      <div class="modal-foot"><button class="ghost-btn" data-close>Cancel</button><button class="danger-btn" id="insDel">Delete</button></div>`, root => {
+      $('[data-close]', root).onclick = closeModal;
+      $('#insDel', root).onclick = async () => { closeModal(); try { await api('DELETE', insUrl(kind)); await loadInsights(); } catch (err) { fail(err); } };
+    });
+  }
+}));
+
+async function editInsight(kind) {
+  let text = st.insightText[kind];
+  if (text == null) { try { text = (await api('GET', insUrl(kind))).text; } catch (e) { fail(e); return; } }
+  openModal(`<div class="modal-head"><h2>Edit the ${INS[kind].label.toLowerCase()}</h2><p>Markdown.${kind === 'facts' ? ' Keep the “### [F01] Title” and “- **Speaker:**” lines: the Facts tab and search read them. Saved facts go to the project knowledge too.' : ''}</p></div>
+    <div class="modal-body"><textarea class="field ins-editor" id="insText" spellcheck="true" data-no-i18n></textarea></div>
+    <div class="modal-foot"><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="insSave">Save</button></div>`, root => {
+    $('#insText', root).value = text;
+    $('[data-close]', root).onclick = closeModal;
+    $('#insSave', root).onclick = async () => {
+      try {
+        const d = await api('PUT', insUrl(kind), { text: $('#insText', root).value });
+        closeModal();
+        st.insights = d; st.insightText[kind] = null;
+        renderInsightTabs(); renderInsight(kind);
+        toast('Saved', 'ok');
+      } catch (e) { fail(e); }
+    };
+  }, true);
+}
+setInterval(() => { if ((st.tab === 'summary' || st.tab === 'facts') && insRunning(st.tab)) renderInsight(st.tab); }, 5000);
 
 // ── Chat ───────────────────────────────────────────────────────────────────
 async function loadChat() {
@@ -2124,6 +2468,8 @@ function aiPicker(a, { chat = false } = {}) {
           <div class="help"><span id="aiTestRes" class="check-res"></span>${chat ? '' : ' Beautify and chat use this model.'}</div></div></div>
         ${chat ? `<div class="frow"><label>Chat model</label><div><input class="field" id="aiChatModel" list="aiModels">
           <div class="help">Empty: the Beautify model. Test lists the provider's models.</div></div></div>` : ''}
+        <div class="frow ai-think"><label>Thinking</label><div><label class="switch" style="padding-top:5px"><input type="checkbox" id="aiThink"><span class="knob"></span>Let the model think before answering</label>
+          <div class="help">Thinking models (Qwen3 and others) on llama.cpp, vLLM or SGLang. Off is much faster, and a long transcript can't run out of context while the model thinks.</div></div></div>
         <div class="help ai-note">With an API, Beautify is one pass over the transcript and the screenshots' text (no images, no tools); chat sees the transcript and your notes.</div>
       </div>`;
   const mount = root => {
@@ -2146,12 +2492,15 @@ function aiPicker(a, { chat = false } = {}) {
         $('#aiChatModel', root).value = same ? (a.chat_model || '') : '';
         $('#aiChatModel', root).placeholder = 'Same as Beautify';
       }
+      $('.ai-think', root).classList.toggle('hidden', !p.local);
+      $('#aiThink', root).checked = a.thinking !== false;
       $('#aiModels', root).innerHTML = '';
       $('#aiTestRes', root).textContent = '';
       if (p.local && p.base_url && !same) $('#aiTest', root).click();   // list the installed models
     };
     const form = () => ({ engine: sel.engine, provider: sel.provider, api_key: $('#aiKey', root).value.trim(),
       base_url: $('#aiBase', root).value.trim(), model: $('#aiModel', root).value.trim(),
+      ...(P[sel.provider].local ? { thinking: $('#aiThink', root).checked } : {}),
       ...(chat ? { chat_model: $('#aiChatModel', root).value.trim() } : {}) });
     $$('.ai-card', root).forEach(c => c.onclick = () => {
       if (c.dataset.id === 'claude') sel.engine = 'claude'; else { sel.engine = 'api'; sel.provider = c.dataset.id; }
@@ -2247,9 +2596,9 @@ $('#themeBtn').onclick = () => {
 function switchTab(tab) {
   st.tab = tab;
   $$('#mainTabs .tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  $('#tab-live').classList.toggle('hidden', tab !== 'live');
-  $('#tab-beautified').classList.toggle('hidden', tab !== 'beautified');
+  ['live', 'beautified', 'summary', 'facts'].forEach(t => $(`#tab-${t}`).classList.toggle('hidden', tab !== t));
   if (tab === 'beautified') renderDoc();
+  if (tab === 'summary' || tab === 'facts') renderInsight(tab);
 }
 $$('#mainTabs .tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 function switchSide(side) {
@@ -2415,8 +2764,12 @@ async function handle(m) {
     case 'external':
       if (m.project === st.project) { st.external = { files: m.files, speakers: m.speakers }; renderExternal(); }
       break;
-    case 'toast': toast(m.text, m.level || 'info'); break;
+    // Recognizer errors (a missing library, a model that failed to load) carry details worth
+    // reading: keep them up for a while.
+    case 'toast': toast(m.text, m.level || 'info', m.level === 'error' ? 30000 : undefined); break;
     case 'projects_changed': onProjectsChanged(m); break;
+    case 'folders_changed': onProjectsChanged({}); break;
+    case 'insight': onInsight(m); break;
     case 'download': onDownload(m); break;
   }
 }
@@ -2443,12 +2796,13 @@ function applyNotes(text, external) {
 }
 
 async function loadNotes() {
-  if (!st.project) return;
+  if (!st.project) { st.notes.dirty = false; $('#notesPath').textContent = ''; applyNotes(''); return; }
   try {
     const d = await api('GET', notesUrl());
     st.notes.dirty = false;
     st.notes.path = d.path;
-    $('#notesPath').textContent = d.path.replace(/^.*\/projects\//, 'projects/');
+    $('#notesPath').textContent = d.path.replace(/^.*[\\/](projects|ushi[\\/]transcripts)[\\/]/, '$1/').replace(/\\/g, '/');
+    $('#notesPath').title = d.path;
     applyNotes(d.text);
   } catch (e) { fail(e); }
 }
@@ -2472,6 +2826,20 @@ $('#notesArea').addEventListener('input', () => {
   notesTimer = setTimeout(saveNotesNow, 700);
 });
 $('#notesArea').addEventListener('blur', saveNotesNow);
+// Notes that are true for the whole project (hybrids → Hybris): into the project's notes,
+// which every transcript of the project gets. The selected lines, or all the notes.
+$('#notesToFolder').addEventListener('mousedown', e => e.preventDefault());    // keep the selection
+$('#notesToFolder').onclick = async () => {
+  if (!st.project) return;
+  const area = $('#notesArea');
+  const sel = area.value.slice(area.selectionStart, area.selectionEnd);
+  await saveNotesNow();
+  try {
+    const r = await api('POST', `/api/projects/${encodeURIComponent(st.project)}/notes/to-folder`, { text: sel.trim() ? sel : null });
+    toast(r.added ? `${r.added} line${r.added === 1 ? '' : 's'} added to the notes of the project “${r.folder_name}”`
+      : `The project “${r.folder_name}” already has these notes`, r.added ? 'ok' : 'info', 5000);
+  } catch (e) { fail(e); }
+};
 window.addEventListener('beforeunload', () => {
   if (st.notes.dirty && st.project) navigator.sendBeacon && fetch(notesUrl(), { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: $('#notesArea').value, client: CLIENT_ID }) });
 });

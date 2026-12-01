@@ -41,19 +41,22 @@ $('#themeBtn').onclick = () => {
   try { localStorage.setItem('vr-theme', t); } catch (_) { /* */ }
 };
 
-const st = { tasks: [], open: new Set(), draft: null, text: '', rows: [] };
+const st = { tasks: [], open: new Set(), draft: null, text: '', rows: [], folder: 'default' };
 
 // ── Links / CSV rows / cURL commands (parsed by batch.py: /api/batch/parse) ──
 const NAME_RE = /^[A-Za-z0-9._ -]+$/;
 const host = u => { try { return new URL(u).host; } catch (_) { return ''; } };
 // YouTube has a thumbnail per id; a stream has none we could load (its CDN wants the site's Referer)
-const thumbHtml = (kind, id, cls = 'b-thumb', audio = false) => (kind === 'file'
+const thumbHtml = (kind, id, cls = 'b-thumb', audio = false) => (kind === 'transcript'
+  ? `<div class="${cls} b-thumb-stream" title="Meeting transcript (imported, not transcribed)">≡</div>`
+  : kind === 'file'
   ? `<div class="${cls} b-thumb-stream" title="Local ${audio ? 'audio' : 'video'} file">${audio ? '♪' : '▶'}</div>`
   : kind === 'stream'
     ? `<div class="${cls} b-thumb-stream" title="Video stream">▶</div>`
     : `<img class="${cls}" src="https://i.ytimg.com/vi/${encodeURIComponent(id)}/mqdefault.jpg" alt="" loading="lazy">`);
 const fmtSize = b => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
-const srcLabel = r => (r.kind === 'file'
+const srcLabel = r => (r.kind === 'transcript' ? (r.url || `${r.project} · ${r.sid || ''}`)
+  : r.kind === 'file'
   ? `${r.url}${r.size ? ` · ${fmtSize(r.size)}` : ''}`
   : r.kind === 'stream'
     ? `${host(r.url)}${r.header_names && r.header_names.length ? ` · ${r.header_names.length} header${r.header_names.length > 1 ? 's' : ''} from cURL` : ''}`
@@ -74,6 +77,7 @@ function renderAdd() {
       <div class="b-step"><span class="b-num">1</span><h2>Add videos</h2></div>
       <p class="b-help">One link per line: YouTube, another video site yt-dlp knows (VK Video, Vimeo, Rutube…), or a video stream (<span class="mono">.m3u8</span>). CSV rows work too: <span class="mono">url,project,auto_frames,beautify</span></p>
       <p class="b-help">Video or audio files on this computer: <b>Choose files…</b> (or paste their full paths, one per line). They are read where they are, nothing is copied: keep them there until the transcription is done.</p>
+      <p class="b-help">Meeting transcripts (<span class="mono">.vtt</span>, <span class="mono">.srt</span>, Teams <span class="mono">.docx</span>) are imported instead of transcribed: a transcript each, then Beautify and facts.</p>
       <p class="b-help">A video behind a login: open it in the browser, DevTools → Network → filter <span class="mono">m3u8</span> → right-click the request → Copy → <b>Copy as cURL (bash)</b>, and paste the whole command here. Its headers (Referer, cookies) go along with the download. Prefer <span class="mono">playlist.m3u8</span> over <span class="mono">480p/video.m3u8</span>: it has every quality, the best one is taken.</p>
       <textarea class="field b-urls" id="urls" rows="9" spellcheck="false" placeholder="https://www.youtube.com/watch?v=…&#10;https://…/playlist.m3u8&#10;curl 'https://…/playlist.m3u8' -H 'referer: …'">${esc(st.text)}</textarea>
       <div class="b-foot"><button class="ghost-btn" id="pickBtn" title="Pick video / audio files on this computer: they are transcribed where they are, not copied">Choose files…</button>
@@ -114,24 +118,30 @@ function renderAdd() {
     };
     return;
   }
-  const allOn = k => d.every(r => r[k] || (k === 'auto_frames' && r.audio_only));
+  const noFrames = r => r.audio_only || r.kind === 'transcript';
+  const allOn = k => d.every(r => r[k] || (k === 'auto_frames' && noFrames(r)));
   el.innerHTML = `
     <div class="b-step"><span class="b-num">2</span><h2>Set up ${d.length} video${d.length > 1 ? 's' : ''}</h2></div>
-    <p class="b-help">Each video gets its own project. Name it now: the video id is only a placeholder.</p>
+    <div class="b-folder"><span class="opt-label">Project</span>
+      <select class="field" id="folderSel" title="The project folder the transcripts are created in">${folders.map(f => `<option value="${esc(f.id)}" ${f.id === st.folder ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select>
+      <span class="b-help mono" title="Where the transcripts go">${esc((folders.find(f => f.id === st.folder) || {}).transcripts || '')}</span></div>
+    <p class="b-help">Each video gets its own transcript. Name it now: the video id is only a placeholder.</p>
     <div class="b-cfg-head">
-      <span>Video / project</span>
+      <span>Source / transcript</span>
       <label class="switch" title="Auto frames for all"><input type="checkbox" id="allAf" ${allOn('auto_frames') ? 'checked' : ''}><span class="knob"></span>Frames</label>
       <label class="switch" title="Beautify for all"><input type="checkbox" id="allBf" ${allOn('beautify') ? 'checked' : ''}><span class="knob"></span>Beautify</label>
+      <label class="switch" title="Extract facts for all: who said what, when and in what context"><input type="checkbox" id="allFx" ${allOn('facts') ? 'checked' : ''}><span class="knob"></span>Facts</label>
     </div>
     <div class="b-cfg">${d.map((r, i) => `
       <div class="b-cfg-row" data-i="${i}">
         ${thumbHtml(r.kind, r.video_id, 'b-thumb', r.audio_only)}
         <div class="b-cfg-main">
-          <input class="field b-proj" value="${esc(r.project)}" placeholder="Project name" title="Project (folder) for this video: letters, digits, spaces, . _ -">
-          <div class="b-cfg-url mono" title="${esc(r.url)}">${esc(srcLabel(r))}${projectExists(r.project) ? ' · <span class="b-note">project exists: a new session is added</span>' : ''}</div>
+          <input class="field b-proj" value="${esc(r.project)}" placeholder="Transcript name" title="Transcript (folder) for this video: letters, digits, spaces, . _ -">
+          <div class="b-cfg-url mono" title="${esc(r.url)}">${esc(srcLabel(r))}${existsNote(r.project)}</div>
         </div>
-        <label class="switch" title="${r.audio_only ? 'An audio file has no frames' : 'Auto frames: keep the frames of the video that show something new'}"><input type="checkbox" data-k="auto_frames" ${r.auto_frames ? 'checked' : ''} ${r.audio_only ? 'disabled' : ''}><span class="knob"></span></label>
+        <label class="switch" title="${r.kind === 'transcript' ? 'A transcript has no frames' : r.audio_only ? 'An audio file has no frames' : 'Auto frames: keep the frames of the video that show something new'}"><input type="checkbox" data-k="auto_frames" ${r.auto_frames ? 'checked' : ''} ${noFrames(r) ? 'disabled' : ''}><span class="knob"></span></label>
         <label class="switch" title="Beautify: build the annotated document when the transcript is ready"><input type="checkbox" data-k="beautify" ${r.beautify ? 'checked' : ''}><span class="knob"></span></label>
+        <label class="switch" title="Extract facts after Beautify: who said what, when and in what context (Facts tab, project knowledge)"><input type="checkbox" data-k="facts" ${r.facts ? 'checked' : ''}><span class="knob"></span></label>
         <button class="icon-btn b-x" title="Leave this one out">✕</button>
       </div>`).join('')}</div>
     <div class="b-foot"><button class="ghost-btn" id="backBtn">Back</button><div class="spacer"></div>
@@ -143,15 +153,19 @@ function renderAdd() {
     row.querySelectorAll('input[data-k]').forEach(c => { c.onchange = () => { r[c.dataset.k] = c.checked; }; });
     $('.b-x', row).onclick = () => { d.splice(+row.dataset.i, 1); if (!d.length) st.draft = null; renderAdd(); };
   });
-  $('#allAf').onchange = e => { d.forEach(r => { r.auto_frames = e.target.checked && !r.audio_only; }); renderAdd(); };
+  $('#folderSel').onchange = e => { st.folder = e.target.value; renderAdd(); };
+  $('#allAf').onchange = e => { d.forEach(r => { r.auto_frames = e.target.checked && !noFrames(r); }); renderAdd(); };
+  $('#allFx').onchange = e => { d.forEach(r => { r.facts = e.target.checked; }); renderAdd(); };
   $('#allBf').onchange = e => { d.forEach(r => { r.beautify = e.target.checked; }); renderAdd(); };
   $('#backBtn').onclick = () => { st.draft = null; renderAdd(); };
   $('#addBtn').onclick = async () => {
     const bad = d.find(r => !NAME_RE.test(r.project) || r.project.startsWith('.'));
-    if (bad) { toast(`Project name “${bad.project}”: use letters, digits, spaces, . _ -`, 'error'); return; }
+    if (bad) { toast(`Transcript name “${bad.project}”: use letters, digits, spaces, . _ -`, 'error'); return; }
+    const taken = d.find(r => projects.has(r.project) && projects.get(r.project) !== st.folder);
+    if (taken) { toast(`A transcript named “${taken.project}” already exists in another project: choose another name`, 'error'); return; }
     $('#addBtn').disabled = true;
     try {
-      await api('POST', '/api/batch/tasks', { tasks: d.map(r => ({ url: r.url, headers: r.headers, project: r.project, auto_frames: r.auto_frames, beautify: r.beautify })) });
+      await api('POST', '/api/batch/tasks', { tasks: d.map(r => ({ url: r.url, headers: r.headers, project: r.project, folder: st.folder, auto_frames: r.auto_frames, beautify: r.beautify, facts: !!r.facts })) });
       toast(`${d.length} task${d.length > 1 ? 's' : ''} added`, 'ok');
       st.draft = null; st.text = ''; st.rows = [];
       renderAdd();
@@ -159,15 +173,29 @@ function renderAdd() {
   };
 }
 
-let projects = new Set();
-const projectExists = name => projects.has(name);
-api('GET', '/api/projects').then(list => { projects = new Set(list.map(p => p.name)); if (st.draft) renderAdd(); }).catch(() => {});
+// Transcripts by name → their project folder; the project folders to choose from
+let projects = new Map(), folders = [{ id: 'default', name: 'Default' }];
+const folderName = id => (folders.find(f => f.id === id) || {}).name || id;
+const existsNote = name => (!projects.has(name) ? ''
+  : projects.get(name) === st.folder ? ' · <span class="b-note">transcript exists: a new session is added</span>'
+    : ` · <span class="b-bad">a transcript with this name is in the project “${esc(folderName(projects.get(name)))}”</span>`);
+api('GET', '/api/projects').then(list => { projects = new Map(list.map(p => [p.name, p.folder])); if (st.draft) renderAdd(); }).catch(() => {});
+Promise.all([api('GET', '/api/folders'), api('GET', '/api/settings')]).then(([fs, s]) => {
+  folders = fs;
+  const want = new URLSearchParams(location.search).get('folder') || s.last_folder;
+  st.folder = folders.some(f => f.id === want) ? want : folders[0].id;
+  if (st.draft) renderAdd();
+}).catch(() => {});
 
 // ── Queue ──────────────────────────────────────────────────────────────────
-const STAGE_LABEL = { download: 'Download', recognize: 'Transcribe', beautify: 'Beautify' };
+const STAGES = ['download', 'recognize', 'beautify', 'facts'];
+const STAGE_LABEL = { download: 'Download', recognize: 'Transcribe', beautify: 'Beautify', facts: 'Facts' };
+// A meeting transcript file is imported, not transcribed
+const stageLabel = (t, n) => (n === 'recognize' && t.kind === 'transcript' ? 'Import' : STAGE_LABEL[n]);
 const STATE_LABEL = {
   queued: 'Queued', download: 'Downloading', recognize: 'Transcribing', beautify: 'Beautifying',
-  'waiting-recognize': 'Waiting to transcribe', 'waiting-beautify': 'Waiting to beautify', hold: 'On hold', done: 'Done',
+  'waiting-recognize': 'Waiting to transcribe', 'waiting-beautify': 'Waiting to beautify', facts: 'Extracting facts',
+  'waiting-facts': 'Waiting for facts', hold: 'On hold', done: 'Done',
 };
 const ICONS = {
   done: '<svg viewBox="0 0 20 20" class="ico"><path d="M5 10.5l3 3 7-7"/></svg>',
@@ -179,16 +207,18 @@ function stagePill(t, name) {
   const s = t.stages[name];
   if (name === 'download' && t.kind === 'file')
     return `<div class="b-stage done" title="${esc(t.url)}: read where it is, not copied">${ICONS.done}<span>Local file</span></div>`;
+  if (name === 'download' && t.kind === 'transcript')
+    return `<div class="b-stage done" title="${esc(t.url || 'Imported on the Projects page')}">${ICONS.done}<span>Transcript</span></div>`;
   const pct = s.status === 'running' && s.progress != null ? ` ${Math.round(s.progress)}%` : '';
   const icon = s.status === 'running' ? '<span class="spinner tiny"></span>' : (ICONS[s.status] || '<span class="b-dot"></span>');
   const waiting = s.status === 'pending' && t.state === `waiting-${name}`;
-  return `<div class="b-stage ${s.status}${waiting ? ' waiting' : ''}" title="${esc(STAGE_LABEL[name])}: ${esc(waiting ? 'waiting for its turn' : s.status)}">
-    ${icon}<span>${STAGE_LABEL[name]}${pct}</span>
+  return `<div class="b-stage ${s.status}${waiting ? ' waiting' : ''}" title="${esc(stageLabel(t, name))}: ${esc(waiting ? 'waiting for its turn' : s.status)}">
+    ${icon}<span>${stageLabel(t, name)}${pct}</span>
     ${s.status === 'running' && s.progress != null ? `<i style="width:${Math.max(0, Math.min(100, s.progress))}%"></i>` : ''}</div>`;
 }
 
 function activity(t) {
-  const name = ['download', 'recognize', 'beautify'].find(n => t.stages[n].status === 'running');
+  const name = STAGES.find(n => t.stages[n].status === 'running');
   if (name) {
     const s = t.stages[name];
     const txt = [s.note, s.line].filter(Boolean).join(' · ');
@@ -196,6 +226,7 @@ function activity(t) {
   }
   if (t.state === 'waiting-recognize') return '<div class="b-act">Downloaded · waiting for the recognizer (one video at a time)</div>';
   if (t.state === 'waiting-beautify') return '<div class="b-act">Transcribed · waiting for Beautify (one at a time)</div>';
+  if (t.state === 'waiting-facts') return '<div class="b-act">Waiting for Extract facts (one at a time)</div>';
   if (t.state === 'queued') return '<div class="b-act">Waiting for a download slot</div>';
   if (t.state === 'done') {
     const r = t.stages.recognize, b = t.stages.beautify;
@@ -205,11 +236,11 @@ function activity(t) {
 }
 
 function holdBox(t) {
-  return ['download', 'recognize', 'beautify'].filter(n => t.stages[n].status === 'hold').map(n => {
+  return STAGES.filter(n => t.stages[n].status === 'hold').map(n => {
     const s = t.stages[n];
     const cont = n === 'recognize' && s.position ? ` (continues from ${fmtHms(s.position)})` : '';
-    return `<div class="b-hold"><div class="b-hold-head">${ICONS.hold}<b>${STAGE_LABEL[n]} is on hold</b><div class="spacer"></div>
-      <button class="ghost-btn small" data-restart="${n}" title="Take it off hold and run the ${STAGE_LABEL[n].toLowerCase()} stage again${esc(cont)}">Restart ${STAGE_LABEL[n].toLowerCase()}${esc(cont)}</button></div>
+    return `<div class="b-hold"><div class="b-hold-head">${ICONS.hold}<b>${stageLabel(t, n)} is on hold</b><div class="spacer"></div>
+      <button class="ghost-btn small" data-restart="${n}" title="Take it off hold and run the ${stageLabel(t, n).toLowerCase()} stage again${esc(cont)}">Restart ${stageLabel(t, n).toLowerCase()}${esc(cont)}</button></div>
       <pre class="b-err">${esc(s.error || 'Stopped')}</pre></div>`;
   }).join('');
 }
@@ -220,11 +251,11 @@ function taskCard(t) {
   const log = t.stages.download.log || [];
   const open = st.open.has(t.id);
   const sub = t.stages.download.subtitles;
-  const opts = [t.auto_frames ? 'auto frames' : '', t.beautify ? 'beautify' : 'no beautify',
+  const opts = [t.auto_frames ? 'auto frames' : '', t.beautify ? 'beautify' : 'no beautify', t.facts ? 'facts' : '',
     sub ? `subtitles: ${sub.lang}${sub.auto ? ' (auto)' : ''}` : ''].filter(Boolean).join(' · ');
   const sid = t.stages.recognize.sid;
   return `<article class="b-task ${t.state}" data-id="${t.id}">
-    ${t.kind === 'stream' || t.kind === 'file' ? `<div class="b-thumb-link">${thumbHtml(t.kind, '', 'b-thumb', t.audio_only)}</div>`
+    ${t.kind === 'stream' || t.kind === 'file' || t.kind === 'transcript' ? `<div class="b-thumb-link">${thumbHtml(t.kind, '', 'b-thumb', t.audio_only)}</div>`
     : `<a class="b-thumb-link" href="${esc(t.url)}" target="_blank" rel="noopener" title="Open on YouTube">${thumbHtml('youtube', t.video_id)}</a>`}
     <div class="b-body">
       <div class="b-row1">
@@ -233,7 +264,7 @@ function taskCard(t) {
         <button class="icon-btn b-del" title="Remove from the queue (a running stage is stopped; the project and its files stay)">✕</button>
       </div>
       <div class="b-meta"><a href="/?project=${encodeURIComponent(t.project)}${sid ? `&session=${encodeURIComponent(sid)}` : ''}" target="ushi-main" title="Open the project in the main window"><b>${esc(t.project)}</b></a> · ${esc(opts)} · <span class="mono" title="${esc(t.url)}">${esc(srcLabel(t))}</span></div>
-      <div class="b-stages">${['download', 'recognize', 'beautify'].map(n => stagePill(t, n)).join('<span class="b-link"></span>')}</div>
+      <div class="b-stages">${STAGES.map(n => stagePill(t, n)).join('<span class="b-link"></span>')}</div>
       ${activity(t)}
       ${holdBox(t)}
       ${log.length ? `<button class="link-btn b-logbtn">${open ? 'Hide' : 'Show'} yt-dlp output</button>${open ? `<pre class="b-log mono">${esc(log.join('\n'))}</pre>` : ''}` : ''}
@@ -274,7 +305,7 @@ $('#list').addEventListener('click', async e => {
     catch (err) { fail(err); b.disabled = false; }
   } else if (e.target.closest('.b-del')) {
     const t = st.tasks.find(x => x.id === id);
-    const running = t && ['download', 'recognize', 'beautify'].includes(t.state);
+    const running = t && STAGES.includes(t.state);
     if (running && !confirmDelete(card)) return;
     try { await api('DELETE', `/api/batch/tasks/${id}`); } catch (err) { fail(err); }
   }

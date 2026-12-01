@@ -2,17 +2,21 @@
 """Batch: a queue of videos (YouTube, HLS .m3u8 streams, local video / audio files), each
 download (yt-dlp) → transcribe → Beautify.
 
-Every task gets its own project (projects/<project>/), the video goes to its audio/ folder.
+Every task gets its own project (projects/<project>/, or <folder>/ushi/transcripts/<project>/ in a
+project folder: "folder" in the spec, --folder on the command line), the video goes to its audio/ folder.
+A meeting transcript file (.vtt, .srt, Teams .docx) is imported instead (imports.py): no download,
+the recognize stage converts it into a session.
 Stages:
   download    yt-dlp, up to --parallel (3) at once
   recognize   main.py on the video (background mode), one at a time, in the order the
               downloads finished; an interrupted run is continued where it stopped
   beautify    the final Beautify of the session (optional), one at a time
+  facts       Extract facts of the session (optional, knowledge.py), one at a time
 A failed or interrupted stage puts the task on hold (with the reason); restarting the stage
 takes it off hold. When nothing is left to do, `run` exits.
 
-Tasks are CSV rows:  url[,project[,auto_frames[,beautify]]]   (a header row is optional;
-project defaults to the video id, auto_frames / beautify to 1; 1/0, yes/no, true/false).
+Tasks are CSV rows:  url[,project[,auto_frames[,beautify[,facts]]]]   (a header row is optional;
+project defaults to the video id, auto_frames / beautify to 1, facts to 0; 1/0, yes/no, true/false).
 url is a YouTube link, or a stream (.m3u8) / video file link. A whole cURL command works as
 well (the browser's DevTools → Network → the .m3u8 request → Copy as cURL): its headers
 (Referer, Cookie, ...) go along with every request, so videos behind a login download too.
@@ -52,7 +56,9 @@ import external
 import native_helpers
 import sessions as S
 
-STAGES = ("download", "recognize", "beautify")
+STAGES = ("download", "recognize", "beautify", "facts")
+# meeting transcripts (Teams .vtt, ...) are imported instead of recognized (imports.py)
+TRANSCRIPT_SUFFIXES = (".vtt", ".srt", ".docx")
 DEFAULT_PARALLEL = 3
 LOG_LINES = 200
 VIDEO_SUFFIXES = (".mp4", ".mkv", ".webm", ".mov", ".m4v")
@@ -195,8 +201,9 @@ def parse_rows(text: str) -> list[dict]:
         row = [c.strip() for c in next(csv.reader([entry]), [])]
         if not row or not row[0] or row[0].lower() == "url":
             continue
-        row += [""] * (4 - len(row))
-        out.append({"url": row[0], "project": row[1], "auto_frames": _bool(row[2]), "beautify": _bool(row[3])})
+        row += [""] * (5 - len(row))
+        out.append({"url": row[0], "project": row[1], "auto_frames": _bool(row[2]), "beautify": _bool(row[3]),
+                    "facts": _bool(row[4], False)})
     return out
 
 
@@ -229,12 +236,41 @@ def project_from_name(name: str) -> str:
     return clean[:60].strip(" ._") or "file"
 
 
+def _check_folder(spec: dict, project: str) -> str:
+    """The task's project folder (where its transcript is created); a transcript of that name
+    in another project folder is an error, not something to write into."""
+    folder = S.get_folder(str(spec.get("folder") or "") or None)
+    where = S.folder_of(project)
+    if where["id"] != folder["id"] and (S.transcripts_root(where) / project).is_dir():
+        raise ValueError(f"A transcript named “{project}” already exists in the project “{where['name']}”")
+    return folder["id"]
+
+
 def check_spec(spec: dict) -> dict:
     """Validated task spec; raises ValueError with a readable reason."""
     if spec.get("error"):
         raise ValueError(spec["error"])
     url = str(spec.get("url") or "").strip()
+    if spec.get("kind") == "transcript" and spec.get("sid") and not url:
+        # a session imported already (Projects page → Import): Beautify / facts only
+        project = S.safe_name(str(spec.get("project") or ""))
+        sid = S.safe_name(str(spec["sid"]))
+        if not S.transcript_path(project, sid).exists():
+            raise ValueError(f"No session {sid} in “{project}”")
+        return {"url": "", "kind": "transcript", "video_id": f"{project}/{sid}", "project": project, "sid": sid,
+                "folder": S.folder_of(project)["id"], "title": str(spec.get("title") or ""), "auto_frames": False,
+                "beautify": bool(spec.get("beautify", True)), "facts": bool(spec.get("facts", False))}
     lp = local_path(url)
+    if lp and lp.suffix.lower() in TRANSCRIPT_SUFFIXES:
+        lp = lp.resolve()
+        if not lp.is_file():
+            raise ValueError(f"File not found: {lp}")
+        import imports
+        project = str(spec.get("project") or "").strip() or imports.transcript_name(lp.name)
+        S.safe_name(project)
+        return {"url": str(lp), "kind": "transcript", "video_id": file_id(lp), "project": project,
+                "folder": _check_folder(spec, project), "size": lp.stat().st_size, "auto_frames": False,
+                "beautify": bool(spec.get("beautify", True)), "facts": bool(spec.get("facts", False))}
     if lp:
         lp = lp.resolve()
         suffix = lp.suffix.lower()
@@ -246,10 +282,10 @@ def check_spec(spec: dict) -> dict:
         project = str(spec.get("project") or "").strip() or project_from_name(lp.stem)
         S.safe_name(project)
         return {"url": str(lp), "kind": "file", "video_id": file_id(lp), "project": project,
-                "audio_only": audio, "size": lp.stat().st_size,
+                "folder": _check_folder(spec, project), "audio_only": audio, "size": lp.stat().st_size,
                 # an audio file has no picture: auto frames would capture the screen instead
                 "auto_frames": False if audio else bool(spec.get("auto_frames", True)),
-                "beautify": bool(spec.get("beautify", True))}
+                "beautify": bool(spec.get("beautify", True)), "facts": bool(spec.get("facts", False))}
     headers = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
     vid = youtube_id(url)
     if vid:
@@ -264,8 +300,9 @@ def check_spec(spec: dict) -> dict:
         kind, vid = "stream", stream_id(url)
     project = str(spec.get("project") or "").strip() or (vid if kind == "youtube" else vid[:8])
     S.safe_name(project)        # letters, digits, . _ - and spaces
-    out = {"url": url, "kind": kind, "video_id": vid, "project": project,
-           "auto_frames": bool(spec.get("auto_frames", True)), "beautify": bool(spec.get("beautify", True))}
+    out = {"url": url, "kind": kind, "video_id": vid, "project": project, "folder": _check_folder(spec, project),
+           "auto_frames": bool(spec.get("auto_frames", True)), "beautify": bool(spec.get("beautify", True)),
+           "facts": bool(spec.get("facts", False))}
     if headers:
         out["headers"] = headers
     return out
@@ -307,16 +344,22 @@ def public_task(task: dict) -> dict:
 
 def new_task(spec: dict) -> dict:
     spec = check_spec(spec)
+    S.ensure_project(spec["project"], spec["folder"])      # in its project folder from the start
     now = time.time()
-    local = spec["kind"] == "file"
+    local = spec["kind"] in ("file", "transcript")
+    imported = spec["kind"] == "transcript" and spec.get("sid")
+    title = spec.get("title") or (Path(spec["url"]).name if local and spec["url"] else "")
     return {
-        "id": uuid.uuid4().hex[:10], **spec, "title": Path(spec["url"]).name if local else "", "created": now,
+        "id": uuid.uuid4().hex[:10], **spec, "title": title, "created": now,
         "stages": {
             # a local file is read where it is: nothing to download
             "download": {"status": "skipped", "file": spec["url"], "finished": now} if local
             else {"status": "pending", "ready": now},
-            "recognize": {"status": "pending", **({"ready": now} if local else {})},
-            "beautify": {"status": "pending" if spec["beautify"] else "skipped"},
+            "recognize": {"status": "done", "sid": spec["sid"], "complete": True, "line": "Imported", "finished": now}
+            if imported else {"status": "pending", **({"ready": now} if local else {})},
+            "beautify": {"status": "pending", **({"ready": now} if imported else {})} if spec["beautify"]
+            else {"status": "skipped"},
+            "facts": {"status": "pending"} if spec.get("facts") else {"status": "skipped"},
         },
     }
 
@@ -441,6 +484,9 @@ class Queue:
                 self.tasks = json.loads(path.read_text(encoding="utf-8")).get("tasks", [])
             except Exception as e:
                 print(f"[batch] could not read {path}: {e}", file=sys.stderr)
+        for t in self.tasks:          # tasks from before a stage existed
+            for name in STAGES:
+                t["stages"].setdefault(name, {"status": "skipped"})
         # Whatever was running when the last process ended didn't finish.
         for t in self.tasks:
             for name, s in t["stages"].items():
@@ -516,9 +562,10 @@ class Orchestrator:
         return sum(1 for (_, s) in self.running if s == stage)
 
     def _eligible(self, stage: str) -> list[dict]:
-        prev = {"recognize": "download", "beautify": "recognize"}.get(stage)
+        prev = {"recognize": "download", "beautify": "recognize", "facts": "beautify"}.get(stage)
         out = [t for t in self.q.tasks if t["stages"][stage]["status"] == "pending"
                and (prev is None or t["stages"][prev]["status"] in ("done", "skipped"))
+               and (stage != "facts" or t["stages"]["recognize"]["status"] == "done")
                and (t["id"], stage) not in self.running]
         # first come, first served: when the task got to this stage
         return sorted(out, key=lambda t: t["stages"][stage].get("ready") or t["created"])
@@ -526,7 +573,7 @@ class Orchestrator:
     def _schedule(self):
         for t in self._eligible("download")[:max(0, self.parallel - self.busy("download"))]:
             self._start(t, "download", self._download(t))
-        for stage, fn in (("recognize", self._recognize), ("beautify", self._beautify)):
+        for stage, fn in (("recognize", self._recognize), ("beautify", self._beautify), ("facts", self._facts)):
             if not self.busy(stage):
                 ready = self._eligible(stage)
                 if ready:
@@ -722,8 +769,50 @@ class Orchestrator:
         self.log(task, "download", log[-1])
         self.on_external(project)
 
+    async def _import(self, task: dict):
+        """A meeting transcript file → a session of the task's transcript (once)."""
+        s = task["stages"]["recognize"]
+        if s.get("sid") and S.transcript_path(task["project"], s["sid"]).exists():
+            s.update(status="done", complete=True)
+            return
+        file = Path(task["url"])
+        if not file.is_file():
+            s.update(status="hold", error=f"The file is not there: {file}")
+            return
+        import imports
+        res = await asyncio.to_thread(imports.import_file, file.name, file.read_bytes(), task.get("folder"),
+                                      task["project"], file.stat().st_mtime, False)
+        s.update(status="done", complete=True, sid=res["sid"],
+                 line=f"Imported {res['lines']} lines" + (f" · {len(res['speakers'])} speakers" if res["speakers"] else ""))
+
+    async def _facts(self, task: dict):
+        s = task["stages"]["facts"]
+        sid = task["stages"]["recognize"].get("sid")
+        if not sid:
+            s.update(status="hold", error="No session to extract facts from")
+            return
+        update = self.updater(task, "facts")
+        if hasattr(self.runner, "facts"):
+            res = await self.runner.facts(task, s, sid, update)
+        else:
+            import knowledge
+            update(note="Extracting facts")
+            try:
+                await asyncio.to_thread(knowledge.generate, task["project"], sid, "facts", None,
+                                        lambda t: update(line=t))
+                res = {"ok": True}
+            except Exception as e:
+                res = {"ok": False, "error": str(e)}
+        if res.get("ok"):
+            s.update(status="done", line="Facts extracted", note="")
+        else:
+            s.update(status="hold", error=res.get("error") or "Extracting the facts failed")
+
     async def _recognize(self, task: dict):
         s = task["stages"]["recognize"]
+        if task.get("kind") == "transcript":
+            await self._import(task)
+            return
         if task.get("kind") == "file":
             file = Path(task["url"])
             if not file.is_file():
@@ -826,7 +915,8 @@ def resume_point(project: str, sid: str) -> float:
 def recognize_args(task: dict, stage: dict, settings: dict) -> dict:
     """The recognizer options shared by both runners: global settings + the task's."""
     return {
-        "engine": settings.get("engine") or "whisper", "lang": settings.get("lang") or "auto",
+        "engine": settings.get("engine") or "whisper", "extra_engines": settings.get("extra_engines") or "",
+        "lang": settings.get("lang") or "auto",
         "speakers": str(settings.get("speakers") or "auto"), "pause": float(settings.get("pause") or 1.5),
         "auto_frames": bool(task.get("auto_frames")), "start": float(stage.get("position") or 0),
         "continue_sid": stage.get("sid") or "",
@@ -848,9 +938,12 @@ class CliRunner:
         events_path.write_text("")
         cmd = [self.python, "-u", str(S.ROOT / "main.py"), task["project"], "600",
                "--source", f"file:{file}", "--events", str(events_path),
-               "--lang", o["lang"], "--pause", str(o["pause"]), "--vocab-file", str(S.notes_path(task["project"]))]
+               "--lang", o["lang"], "--pause", str(o["pause"]), "--vocab-file", str(S.notes_path(task["project"])),
+               "--project-dir", str(pdir.resolve())]
         if o["engine"] != "whisper":
             cmd += ["--engine", o["engine"]]
+        if o["extra_engines"]:
+            cmd += ["--extra-engines", o["extra_engines"]]
         if o["speakers"] != "off":
             cmd += ["--speakers", o["speakers"]]
         if o["auto_frames"]:
@@ -968,7 +1061,7 @@ def cmd_run(a):
             print(f"[{task['project']}] ── {state}{' - ' + held if held else ''}")
 
     q = Queue(state_path, on_change)
-    specs = parse_rows(csv_path.read_text(encoding="utf-8"))
+    specs = [{**x, "folder": a.folder} for x in parse_rows(csv_path.read_text(encoding="utf-8"))]
     known = {(t["video_id"], t["project"]) for t in q.tasks}
     fresh = []
     for spec in specs:
@@ -1032,7 +1125,7 @@ def _server_call(server: str, method: str, path: str, body=None):
 
 
 def cmd_submit(a):
-    specs = parse_rows(Path(a.csv).read_text(encoding="utf-8"))
+    specs = [{**x, "folder": a.folder} for x in parse_rows(Path(a.csv).read_text(encoding="utf-8"))]
     for s in specs:
         try:
             check_spec(s)
@@ -1057,10 +1150,12 @@ def main():
     r.add_argument("csv")
     r.add_argument("--parallel", type=int, default=DEFAULT_PARALLEL, help="Downloads at once (default 3)")
     r.add_argument("--state", default=None, help="State file (default: <csv>.state.json)")
+    r.add_argument("--folder", default="", help="Project folder id (Projects page) for the transcripts; default: the default one")
     r.set_defaults(fn=cmd_run)
     s = sub.add_parser("submit", help="Add the tasks of a CSV to the web UI's queue")
     s.add_argument("csv")
     s.add_argument("--server", default="http://127.0.0.1:8765")
+    s.add_argument("--folder", default="", help="Project folder id for the transcripts; default: the default one")
     s.set_defaults(fn=cmd_submit)
     ls = sub.add_parser("list", help="Show the web UI's queue")
     ls.add_argument("--server", default="http://127.0.0.1:8765")

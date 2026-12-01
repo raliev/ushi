@@ -1,10 +1,22 @@
 faster-whisper>=1.1.0
+# GPU on Linux: the CTranslate2 wheels are built against CUDA 12 and need its cuBLAS
+# (a CUDA 13 system or torch cu13 wheels only bring libcublas.so.13)
+nvidia-cublas-cu12; sys_platform == "linux"
+silero-vad>=5.1            # VAD without torch.hub fetching remote code
 # GigaAM / Parakeet engines (--engine gigaam|parakeet)
 onnx-asr[cpu,hub]>=0.12
 sounddevice>=0.5.0
 numpy>=1.24.0
 torch>=2.0.0
 easyocr>=1.7.0
+opencv-python-headless>=4.8   # auto frames, video detection
+# auto frames picture filter (CLIP: drops faces and repeated slides)
+transformers>=4.36
+# batch: YouTube / stream URLs
+yt-dlp[default]
+# beautify with the "api" engine
+openai>=1.0
+google-genai>=1.0
 # diarization (optional, needed for --speakers flag)
 speechbrain>=1.0.0
 scikit-learn>=1.0.0

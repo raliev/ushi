@@ -25,7 +25,7 @@ body.batch-page { min-height: 100vh; height: auto; overflow: auto; display: flex
 .b-foot { display: flex; align-items: center; gap: 10px; }
 .b-add .primary-btn:disabled { opacity: .45; cursor: default; filter: none; }
 
-.b-cfg-head, .b-cfg-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) 54px 54px 30px; align-items: center; gap: 10px; }
+.b-cfg-head, .b-cfg-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) 54px 54px 54px 30px; align-items: center; gap: 10px; }
 .b-cfg-head { padding: 0 0 6px; border-bottom: 1px solid var(--line); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); font-weight: 600; }
 .b-cfg-head > span { grid-column: 1 / 3; }
 .b-cfg-head .switch { flex-direction: column; gap: 3px; font-size: 10px; }
@@ -100,3 +100,8 @@ body.batch-page { min-height: 100vh; height: auto; overflow: auto; display: flex
 .b-log { margin: 0; max-height: 220px; overflow: auto; padding: 10px 12px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--line);
   font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; color: var(--ink-2); }
 @media (max-width: 640px) { .b-task { grid-template-columns: 1fr; } .b-thumb { width: 100%; height: auto; aspect-ratio: 16 / 9; } }
+
+/* Step 2: the project folder the transcripts go to */
+.b-folder{display:flex;align-items:center;gap:10px;margin:4px 0 10px;flex-wrap:wrap}
+.b-folder select{min-width:180px}
+.b-folder .b-help{margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}

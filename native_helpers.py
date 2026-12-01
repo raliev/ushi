@@ -93,11 +93,15 @@ def add_cuda_dll_dirs():
     """Windows: the cuBLAS / cuDNN DLLs from the nvidia-* pip packages live in
     site-packages/nvidia/*/bin, which the DLL loader doesn't search. CTranslate2 (faster-whisper
     on cuda) looks them up by name, so register those folders (and PATH, for LoadLibrary
-    calls made without the search flags)."""
-    if not IS_WINDOWS:
-        return
+    calls made without the search flags).
+    Linux: see _preload_ct2_cuda_libs."""
     import site
     roots = [Path(p) / "nvidia" for p in site.getsitepackages() + [site.getusersitepackages()]]
+    if sys.platform.startswith("linux"):
+        _preload_ct2_cuda_libs(roots)
+        return
+    if not IS_WINDOWS:
+        return
     for root in roots:
         if not root.is_dir():
             continue
@@ -107,6 +111,41 @@ def add_cuda_dll_dirs():
             except OSError:
                 continue
             os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
+def _preload_ct2_cuda_libs(roots: list[Path]):
+    """Linux: CTranslate2 dlopens cuBLAS / cuDNN by soname, with the major version it was built
+    against (libcublas.so.12 for the PyPI wheels). The libraries' sonames change with every
+    major, so a system CUDA of another major can't stand in. Whatever the system's
+    loader can't find, look up in the pip nvidia-* packages (site-packages/nvidia/*/lib, not on
+    the loader's path) and preload, so CTranslate2's later dlopen finds it already loaded."""
+    import ctypes
+    import mmap
+    import re
+    try:
+        import ctranslate2  # noqa: F401  (loads libctranslate2, so /proc/self/maps has its path)
+        maps = Path("/proc/self/maps").read_text()
+    except (ImportError, OSError):
+        return
+    wanted: set[str] = set()
+    for path in {line.split(None, 5)[-1] for line in maps.splitlines() if "libctranslate2" in line}:
+        try:
+            with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                wanted |= {s.decode() for s in re.findall(rb"lib(?:cublas|cudnn)\w*\.so\.\d+", m)}
+        except (OSError, ValueError):
+            continue
+    for name in sorted(wanted):
+        try:
+            ctypes.CDLL(name, mode=ctypes.RTLD_GLOBAL)      # the system has it
+            continue
+        except OSError:
+            pass
+        for lib in (p for root in roots for p in root.glob(f"*/lib/{name}")):
+            try:
+                ctypes.CDLL(str(lib), mode=ctypes.RTLD_GLOBAL)
+                break
+            except OSError:
+                continue
 
 
 def utf8_stdio():

@@ -1,0 +1,74 @@
+/* ushi - Projects page (on top of style.css, batch.css and manage.css) */
+.pf-main { flex: 1; width: 100%; max-width: 1240px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 860px) { .pf-main { grid-template-columns: 1fr; } .pf-side { position: static !important; } }
+.pf-side { position: sticky; top: 70px; display: flex; flex-direction: column; gap: 10px; }
+.pf-list { display: flex; flex-direction: column; gap: 6px; }
+.pf-item { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink); min-width: 0; }
+.pf-item:hover { border-color: var(--line-strong); }
+.pf-item.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.pf-item-name { font-weight: 640; font-size: 14px; }
+.pf-item-sub { font-size: 12px; color: var(--muted); }
+.pf-item-path { font-size: 11px; color: var(--faint); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pf-tag { font-size: 10.5px; font-weight: 600; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); padding: 0 6px; border-radius: 5px; margin-left: 4px; }
+.pf-add { justify-content: center; }
+.pf-plus { font-size: 16px; margin-right: 6px; }
+
+.pf-detail { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.pf-card { padding: 14px 16px; gap: 10px; overflow: visible; flex: none; }
+.pf-head-row { display: flex; gap: 16px; align-items: flex-start; }
+.pf-names { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.pf-h1 { margin: 0; font-size: 19px; letter-spacing: -.01em; }
+.pf-path { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pf-muted { color: var(--muted); font-size: 12.5px; }
+.pf-links { display: flex; gap: 16px; flex-wrap: wrap; }
+.pf-links .link-btn { font-size: 12.5px; text-decoration: none; }
+.pf-soon { flex-direction: row; align-items: center; gap: 10px; border-style: dashed; color: var(--ink-2); font-size: 13px; }
+.pf-soon .ico { width: 18px; height: 18px; color: var(--faint); flex: none; }
+
+.pf-sec-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pf-sec-head h2 { margin: 0; font-size: 15px; font-weight: 640; }
+.pf-sec-head .ico { width: 14px; height: 14px; }
+.pf-sec-head .primary-btn.small { height: 28px; padding: 0 12px; font-size: 12.5px; border-radius: 8px; display: inline-flex; gap: 6px; align-items: center; }
+.pf-sec-head .primary-btn:disabled { opacity: .5; cursor: default; filter: none; }
+
+.pf-job { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line); font-size: 13px; }
+.pf-job.ok { background: var(--ok-soft); border-color: transparent; }
+.pf-job.bad { background: var(--rec-soft); border-color: transparent; }
+.pf-job-main { flex: 1; min-width: 0; }
+.pf-bar { height: 4px; border-radius: 2px; background: var(--line); margin-top: 6px; overflow: hidden; }
+.pf-bar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+.pf-err { font-size: 12px; margin-top: 4px; color: var(--ink-2); }
+
+.pf-files, .pf-trs { display: flex; flex-direction: column; }
+.pf-file { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); min-width: 0; }
+.pf-ficon .ico { width: 16px; height: 16px; color: var(--faint); }
+.pf-fname { font-size: 13px; color: var(--ink); text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pf-fname:hover { color: var(--accent); text-decoration: underline; }
+.pf-badge { flex: none; font-size: 10.5px; font-weight: 650; padding: 1px 7px; border-radius: 6px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); }
+.pf-badge.notes { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.pf-badge.facts { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+.pf-badge.edited { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
+.pf-fmeta { font-size: 11.5px; color: var(--faint); margin-left: auto; white-space: nowrap; flex: none; }
+.pf-factions { display: flex; gap: 6px; flex: none; }
+.pf-factions .ico { width: 13px; height: 13px; }
+.pf-empty { color: var(--muted); font-size: 13px; padding: 10px 0 4px; }
+
+.pf-tr { display: grid; grid-template-columns: minmax(0, 1fr) 90px 90px 170px 80px; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.pf-tname { color: var(--ink); text-decoration: none; font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pf-tname:hover { color: var(--accent); text-decoration: underline; }
+.pf-when { font-size: 11.5px; }
+.pf-status { justify-self: start; font-size: 11px; font-weight: 650; padding: 1px 8px; border-radius: 6px; color: var(--muted); background: var(--panel-2); }
+.pf-status.new, .pf-status.changed { color: var(--accent); background: var(--accent-soft); }
+.pf-status.done { color: var(--ok); background: var(--ok-soft); }
+.pf-status.edited { color: var(--warn); background: var(--warn-soft); }
+@media (max-width: 760px) { .pf-tr { grid-template-columns: 1fr auto; } .pf-tr .pf-when, .pf-tr > span:nth-child(2) { display: none; } }
+
+.modal.pf-wide { width: min(900px, 100%); }
+.pf-editor { width: 100%; min-height: 52vh; height: auto; resize: vertical; padding: 10px 12px; font: 12.5px/1.55 "SF Mono", ui-monospace, Menlo, monospace; }
+.pf-pathrow { display: flex; gap: 8px; }
+.pf-pathrow .field { flex: 1; min-width: 0; }
+.modal-foot .spacer { flex: 1; }
+.pf-imp-list { font-size: 12px; color: var(--ink-2); max-height: 160px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 0 0 12px; }
+.pf-imp-opt { display: flex; margin: 0 0 8px; }
+.pf-sec-head a.ghost-btn { text-decoration: none; color: inherit; }

@@ -521,6 +521,8 @@ def level1_filters(enabled: bool) -> list[FrameFilter]:
         from frames_l1 import ClipFilter
     except Exception as e:
         print(f"[frames] Level 1 unavailable: {e}", file=sys.stderr)
+        from events import events
+        events.emit("error", where="frames", message=f"picture filter is off: {e}")
         return []
     return [ClipFilter()]
 
@@ -563,11 +565,15 @@ class LiveFrames:
             except Exception as e:
                 print(f"[frames] triage error: {e}", file=sys.stderr)
 
-    def wait_ready(self, timeout: float = 300) -> None:
-        """Wait for the Level-1 model (a file's frames can wait; live ones pass through meanwhile)."""
+    def wait_ready(self, timeout: float = 300) -> bool:
+        """Wait for the Level-1 model to load or fail (a file's frames can wait; live ones pass
+        through meanwhile). False if it is still loading after *timeout*."""
+        deadline = time.monotonic() + timeout
         for f in self.triage.filters:
-            if hasattr(f, "ready"):
-                f.ready.wait(timeout)
+            settled = getattr(f, "settled", None)
+            if settled is not None and not settled.wait(max(0.0, deadline - time.monotonic())):
+                return False
+        return True
 
     def close(self):
         self.q.put(None)
@@ -588,8 +594,8 @@ def run_video(video: Path, out_dir: Path, fps: float, params: Params, start_time
     store = SceneStore(out_dir, start_time or datetime.fromtimestamp(video.stat().st_mtime))
     filters = level1_filters(level1)
     for f in filters:
-        if hasattr(f, "ready"):
-            f.ready.wait(300)    # offline: wait for the model instead of passing frames through
+        if hasattr(f, "settled"):
+            f.settled.wait(300)  # offline: wait for the model instead of passing frames through
     triage = FrameTriage(store, params, filters=filters)
     t0 = time.time()
     idx = 0
