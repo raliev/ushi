@@ -21,6 +21,8 @@ def _cmd(binary: str, script: str) -> list[str] | None:
     if IS_WINDOWS:
         path = ROOT / script
         return [sys.executable, "-u", str(path)] if path.exists() else None
+    if not IS_MAC:          # the binaries in the repo are macOS builds; nothing for Linux yet
+        return None
     path = ROOT / binary
     return [str(path)] if path.exists() else None
 
