@@ -30,6 +30,7 @@ import claude_cli
 import llm_api
 import external
 import image_notes
+import knowledge
 import select_frames
 import sessions as S
 from sessions import (
@@ -57,7 +58,7 @@ Create the {mode_title} of a FULL annotated transcript of a recorded session, as
 ## Inputs
 - Raw speech-to-text transcript (snapshot): {input}
   {n_lines} lines, {t_first}–{t_last}{live_note}
-  Line formats: "[HH:MM:SS] text"; "[HH:MM:SS] [Speaker N] text" (automatic diarization: usually heavily over-split, treat speaker numbers only as weak hints); "[HH:MM:SS] [Me] text" / "[HH:MM:SS] [Them] text" (a call recorded as two channels: Me = the person recording, from their microphone - reliable; Them = everyone else, from the call app's audio; with diarization the Them lines become [Speaker N] next to the [Me] ones); "[HH:MM:SS] [screenshot: /abs/path.png]" (the screen was captured at that moment); "[HH:MM:SS] [selection: text]" (text the presenter highlighted on screen).
+  Line formats: "[HH:MM:SS] text"; "[HH:MM:SS] [Speaker N] text" (automatic diarization: usually heavily over-split, treat speaker numbers only as weak hints); "[HH:MM:SS] [Me] text" / "[HH:MM:SS] [Them] text" (a call recorded as two channels: Me = the person recording, from their microphone - reliable; Them = everyone else, from the call app's audio; with diarization the Them lines become [Speaker N] next to the [Me] ones); "[HH:MM:SS] [Jane Doe] text" (a transcript imported from a meeting tool: the name is the speaker's account name, reliable); "[HH:MM:SS] [screenshot: /abs/path.png]" (the screen was captured at that moment); "[HH:MM:SS] [selection: text]" (text the presenter highlighted on screen).
 - Screenshots taken during the session. View them with the Read tool: they show slides, documents, shared screens and often the meeting's participant list, so use them to identify speakers and to fix names, product names and technical terms. OCR text sits next to each image (.txt) if you need it.
 {shots}
 {frames}- Style reference: {style}
@@ -71,7 +72,7 @@ Create the {mode_title} of a FULL annotated transcript of a recorded session, as
 5. Screenshots: place every screenshot near the moment it was taken, as
    <figure class="shot"><img src="RELATIVE_SRC" alt="…" loading="lazy"><figcaption><span class="time">HH:MM:SS</span>what is shown and why it matters</figcaption></figure>
    Use the exact relative src listed for each screenshot above. (Auto frames, if any, are not yours to place: they are added automatically.)
-6. Header: title, subtitle, date and time range, "Who's speaking" chips, callout legend (only the callout types the document uses), hint. Footer: provenance (source transcript name, number of lines, time range, version {v}, generated {now}) plus notes on speaker attribution and corrected terms.
+6. Header: title, subtitle, date and time range, "Who's speaking" chips, callout legend (only the callout types the document uses), hint. Then, right after the header and before section 1, the summary of the WHOLE session as in the style reference (<section class="overview">): the gist (what it was about, how it ended); what was agreed or decided; what was discussed (main topics, a line each); what is new or important (surprises, risks, numbers, changed positions); who said what (each key person by name: their main points and positions); next steps (who does what, by when). Leave out a block that has nothing; write it in the language of the speech; only what was actually said. Footer: provenance (source transcript name, number of lines, time range, version {v}, generated {now}) plus notes on speaker attribution and corrected terms.
 7. Self-contained HTML with inline CSS, light and dark mode as in the reference, and no external resources except the screenshot images. Write the content as static HTML, with no JavaScript rendering.
 8. Output file: {out}
 {write_rule}
@@ -93,7 +94,8 @@ WRITE_RULE_FULL = """   Create it with the Write tool. For a long transcript, wr
 WRITE_RULE_UPDATE = """   The file ALREADY contains version {pv} of this document, covering the transcript up to {prev_t_last}. Update it IN PLACE with Edit; don't rewrite it from scratch:
    - Append everything said after {prev_t_last} (input lines {from_line}–{n_lines}) as new turns, sections, callouts and screenshot figures, before the footer.
    - Re-check the existing part only where the new material clarifies something (a speaker's identity, a name, a term, new screenshots), and fix those spots.
-   - Update the header (time range, Who's speaking) and the footer (version, line count, time range)."""
+   - Update the header (time range, Who's speaking) and the footer (version, line count, time range).
+   - Rewrite the summary at the top (<section class="overview">) so it covers the whole transcript; add it after the header if the document has none."""
 
 
 FRAMES_BLOCK = """- Auto frames: {n} frames captured from the screen during the session. They are inserted into the document AUTOMATICALLY after you finish, each at its own time: don't add them yourself, and don't Read them all (that would take very long).
@@ -117,9 +119,9 @@ TEMPLATES = {
             "frames": "the auto frames note (with a few key frames the model may look at); empty without frames",
             "style": "path of the style reference HTML",
             "prev_block": "the previous version, for consistency (full / final rebuilds)",
-            "context_block": "the project knowledge base (claude-context), if set",
+            "context_block": "the project's knowledge files (ushi/knowledge) and the claude-context knowledge base, if any",
             "notes_block": "the project's Notes, if any",
-            "ext_block": "external transcripts (Teams, YouTube subtitles), if any",
+            "ext_block": "external transcripts (Teams, YouTube subtitles) and other engines' recognitions, if any",
             "docs_block": "earlier documents in the project's docs/ folder",
             "callout_rule": "one of the two callout blocks below (summary or compare)",
             "v": "version number", "now": "current date and time", "out": "path of the output HTML",
@@ -271,6 +273,8 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
                       "  Use it only for consistency (speaker names, section names, terms); don't compare "
                       "with it. The transcript is the source of truth.\n")
 
+    folder = S.folder_of(project)
+    kfiles = knowledge.context_files(folder, exclude_project=project)
     context_dir = psettings["context_dir"].strip()
     if context_dir and mode != "update":
         context_block = (
@@ -284,11 +288,24 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
             "what is said against what we already know: earlier documents, transcripts, notes.\n")
         callout_source = ("Back up every NEW / CONFIRMS / UPDATES classification with a search of the "
                           "project knowledge base. Never invent prior knowledge.")
+    elif kfiles:
+        context_block = ""
+        callout_source = ("Compare against the project knowledge files listed above, the earlier part of this "
+                          "document and earlier documents of this project, and name the source in \"Prior view\". "
+                          "Where there is no prior source, use NEW. Never invent prior knowledge.")
     else:
         context_block = ""
         callout_source = ("No knowledge base is configured, so compare against the earlier part of this "
                           "document and earlier documents of this project (if any). Where there is no prior "
                           "source, use NEW for new facts and decisions. Never invent prior knowledge.")
+    if kfiles:
+        context_block += (
+            f"- Project knowledge ({S.knowledge_dir(folder)}): what is already known in the project "
+            f"\"{folder['name']}\": its notes, facts extracted from its other transcripts, documents. Read ALL of "
+            "these files before writing:\n" + "".join(f"    {p}\n" for p in kfiles)
+            + "  Use them for names, roles, terms and spellings (the project notes.md is as authoritative as the "
+            "notes below)" + (", and as the prior knowledge the new part is compared with" if mode == "update" else "")
+            + ". They are background: don't copy facts from them into this document as if they were said here.\n")
     callout_rule = (fill(P["callouts_compare"], callout_source=callout_source) if mode == "update"
                     else P["callouts_summary"])
 
@@ -329,6 +346,16 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
         "  - Where ours is garbled or missed something that the external one has, recover it from there.\n"
         "  - Say in the footer that an external transcript was used for speaker attribution.\n") \
         if ext_files_meeting else "")
+
+    alt_files = S.alt_transcripts(project, sid)
+    if alt_files:
+        ext_block += (
+            "- The same speech recognized by other speech-to-text engines (same timeline and timestamps, one line "
+            "per phrase; no diarization):\n" + "".join(f"    {p}  ({p.stem.rsplit('.', 1)[-1]})\n" for p in alt_files)
+            + "  The transcript above is the main one. Read these in full and, wherever ours looks garbled, "
+            "misheard, cut or missing words, compare the same moment in them and keep the most plausible wording "
+            "(for names and terms the notes, the project knowledge and the screenshots decide). They are the SAME "
+            "speech: never add their lines as extra turns, and keep our speakers and times.\n")
 
     if mode == "update" and (ext_files or "<--" in notes):
         write_rule += ("\n   - Re-check speaker attribution in the EXISTING part too, against the external transcript and the "
@@ -371,13 +398,16 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
     return {
         "project": project, "sid": sid, "v": v, "mode": mode, "out": out, "input": snapshot,
         "prompt": prompt, "cwd": cwd, "style": style, "settings": settings,
-        "add_dirs": sorted({str(project_dir(project).resolve()), str(ROOT)}),
+        "add_dirs": sorted({str(project_dir(project).resolve()), str(ROOT)}
+                           | ({str(S.knowledge_dir(folder).resolve())} if kfiles else set())),
         "labels": {str(snapshot): "Reading the transcript", snapshot.name: "Reading the transcript",
                    str(style): "Studying the style reference", style.name: "Studying the style reference",
                    **({str(sdir / prev["html"]): f"Reading previous version v{prev['v']}"} if prev else {}),
-                   **{str(p): "Reading the external transcript" for p in ext_files}},
+                   **{str(p): "Reading the external transcript" for p in ext_files},
+                   **{str(p): f"Comparing with {p.stem.rsplit('.', 1)[-1]}" for p in alt_files},
+                   **{str(p): "Reading the project knowledge" for p in kfiles}},
         "log": sdir / record["log"], "frame_count": len(frames),
-        "ext_files": ext_files, "yt_sources": {str(p): v for p, v in yt_src.items()}, "shot_count": len(shots), "lines": len(timed), "t_last": t_last,
+        "ext_files": ext_files, "alt_files": alt_files, "knowledge_files": kfiles, "yt_sources": {str(p): v for p, v in yt_src.items()}, "shot_count": len(shots), "lines": len(timed), "t_last": t_last,
         "shots": [{**x, "src": _rel(Path(x["path"]), sdir)} for x in shots],
         "image_items": image_notes.index_items(shots, frames),
     }
@@ -913,6 +943,7 @@ API_PREV = """
 API_SHELL = """Make the frame of an annotated transcript document whose body is already written: one HTML document with
 - <!DOCTYPE html>, <head> with a <title> and ALL the CSS of the style reference below (light and dark mode, every class it defines: the body uses them),
 - the header as in the style reference: title, subtitle, date and time range, "Who's speaking" chips, callout legend with only these callout types: {callout_types}, hint,
+- right after the header, the summary of the whole session (<section class="overview"> as in the style reference): the gist; what was agreed or decided; what was discussed; what is new or important; who said what (each key person by name); next steps (who, what, when). Leave out empty blocks; write it in the language of the speech; base it ONLY on the session content below,
 - then a line with exactly {body_mark} where the body goes,
 - the footer: provenance (source transcript {source}, {n_lines} lines, {t_first}–{t_last}, version {v}, generated {now}) and notes on speaker attribution and corrected terms.
 Write the title and subtitle in the language of the speech.
@@ -921,6 +952,9 @@ Speakers (name · role); write each name in the chips exactly as given, it is ho
 {speakers}
 Sections:
 {sections}
+
+The session content (for the summary):
+{digest}
 
 Reply with the HTML only, no markdown fences."""
 
@@ -940,7 +974,8 @@ TEMPLATES.update({
                          "callout_types": "callout types the body uses", "source": "transcript file name",
                          "n_lines": "number of lines", "t_first": "first time", "t_last": "last time",
                          "v": "version", "now": "date and time", "date": "recording date line",
-                         "speakers": "speakers with roles", "sections": "section titles"},
+                         "speakers": "speakers with roles", "sections": "section titles",
+                         "digest": "the written body as text (or its sections and callouts when long), for the summary"},
     },
 })
 
@@ -1041,6 +1076,22 @@ def _speakers(html: str) -> list[str]:
     return [f"{n} · {r}" if r else n for n, r in seen.items()]
 
 
+DIGEST_CHARS = 60000
+
+
+def _digest(body: str) -> str:
+    """What the header call needs to write the summary: the body as text, or, when that is too
+    long, the section titles with their callouts."""
+    text = knowledge.html_to_text(body)
+    if len(text) <= DIGEST_CHARS:
+        return text
+    out = []
+    for m in re.finditer(r'<div class="section[^"]*">(.*?)</div>|<aside class="callout[^"]*">(.*?)</aside>', body, re.S):
+        piece = knowledge.html_to_text(m.group(1) or m.group(2))
+        out.append(f"\n## {piece}" if m.group(1) else piece)
+    return "\n".join(out)[:DIGEST_CHARS]
+
+
 def run_api(spec: dict, on_progress=None, log: RunLog | None = None) -> dict:
     """Beautify with an API model (llm_api), part by part for a long transcript.
     on_progress(chars, note) while it writes. Returns {"warning": …} when something was cut off."""
@@ -1049,6 +1100,8 @@ def run_api(spec: dict, on_progress=None, log: RunLog | None = None) -> dict:
     text = spec["input"].read_text(encoding="utf-8", errors="replace")
     yt = spec.get("yt_sources", {})
     exts = [(p, p.read_text(encoding="utf-8", errors="replace")) for p in spec.get("ext_files", [])]
+    alts = [(p, p.read_text(encoding="utf-8", errors="replace")) for p in spec.get("alt_files", [])]
+    kfiles = spec.get("knowledge_files") or []
     style = spec["style"].read_text(encoding="utf-8")
     P = load_prompts(spec["project"])
     # The requirements part of the (maybe customised) prompt, without the Claude Code file handling
@@ -1133,12 +1186,27 @@ def run_api(spec: dict, on_progress=None, log: RunLog | None = None) -> dict:
             if piece.strip():
                 ext += (f"--- {p.name} ({EXT_KIND.get(src, EXT_KIND[None])})"
                         + ("" if whole else ", only the piece around this part") + f" ---\n{piece}\n")
+        alt = ""
+        for p, body in alts:
+            piece = body if whole else _slice_ext(body, t_from, t_to, True, frac)
+            if piece.strip():
+                alt += f"--- {p.stem.rsplit('.', 1)[-1]} ---\n{piece}\n"
         return (f"## SCREENSHOTS (time, file, src)\n{srcs or '(none)'}\n"
                 + (f"## WHAT WAS ON SCREEN (notes from the screenshots and auto frames, by time; not speech)\n"
                    f"{notes or '(nothing in this part)'}\n\n"
                    if spec.get("screen_notes") else "## SCREENSHOT OCR\n" + ("\n\n".join(ocr) or "(none)") + "\n\n")
                 + f"## RAW TRANSCRIPT\n{part_text}\n"
-                + (f"\n## EXTERNAL TRANSCRIPTS (how to use each is in its heading; keep OUR times)\n{ext}" if ext else ""))
+                + (f"\n## EXTERNAL TRANSCRIPTS (how to use each is in its heading; keep OUR times)\n{ext}" if ext else "")
+                + (f"\n## OTHER ENGINES' RECOGNITION OF THE SAME SPEECH (same times; where the RAW TRANSCRIPT looks "
+                   f"garbled or misheard, compare and keep the most plausible wording; never add these lines as "
+                   f"extra turns)\n{alt}" if alt else "")
+                + knowledge_part)
+
+    knowledge_part = ""
+    if kfiles:
+        knowledge_part = ("\n## PROJECT KNOWLEDGE (what is already known in this project: names, roles, terms, earlier "
+                          "facts; background only, don't present it as said in this session)\n"
+                          + knowledge.context_text(kfiles) + "\n")
 
     parts = split_transcript(text)
     head = "Create a FULL annotated transcript as one self-contained HTML document.\n" + date_line
@@ -1178,7 +1246,8 @@ def run_api(spec: dict, on_progress=None, log: RunLog | None = None) -> dict:
             source=spec["input"].name, n_lines=len(timed), t_first=timed[0] if timed else "",
             t_last=timed[-1] if timed else "", v=spec["v"], now=datetime.now().strftime("%Y-%m-%d %H:%M"),
             date=date_line.strip(), speakers="\n".join(f"  {x}" for x in _speakers(body)) or "  (unknown)",
-            sections="\n".join(f"  {re.sub(r'<[^>]+>', '', x).strip()}" for x in sections) or "  (none)")
+            sections="\n".join(f"  {re.sub(r'<[^>]+>', '', x).strip()}" for x in sections) or "  (none)",
+            digest=_digest(body))
         if notes:
             shell_prompt += f"\n\n## THE USER'S NOTES (names and terms)\n{notes}"
         shell_prompt += f"\n\n## STYLE REFERENCE\n{style}"

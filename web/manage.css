@@ -49,3 +49,6 @@
   .pm-docs { grid-column: 1 / -1; }
 }
 .modal-foot .danger-btn { height: 34px; padding: 0 15px; border-radius: 10px; font-size: 13px; }
+.pm-folder { height: 32px; width: auto; max-width: 200px; }
+.pm-fchip { flex: none; font-size: 11px; font-weight: 600; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); padding: 1px 7px; border-radius: 6px; text-decoration: none; }
+.pm-fchip:hover { color: var(--accent); }

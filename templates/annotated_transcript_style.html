@@ -59,6 +59,14 @@
   .badge.confirm{color:var(--confirm-ink);background:var(--confirm-bg);border:1px solid var(--confirm-bd)}
   .badge.update{color:var(--update-ink);background:var(--update-bg);border:1px solid var(--update-bd)}
   .hint{color:var(--muted);font-size:.82rem;margin:14px 0 26px}
+  .overview{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin:0 0 30px}
+  .overview h2{margin:0 0 8px;font-size:1.05rem}
+  .overview .gist{margin:0 0 14px;font-size:.97rem}
+  .overview h3{margin:0 0 6px;font-size:.78rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  .ov-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px 22px;margin-bottom:14px}
+  .overview ul{margin:0;padding-left:18px;font-size:.9rem}
+  .overview li{margin:3px 0}
+  .ov-who{border-top:1px solid var(--line);padding-top:12px}
   .callout{border-radius:12px;padding:13px 15px 13px 16px;margin:16px 0;border:1px solid var(--line)}
   .callout.new{background:var(--new-bg);border-color:var(--new-bd)}
   .callout.confirm{background:var(--confirm-bg);border-color:var(--confirm-bd)}
@@ -113,6 +121,19 @@
   </div>
   <p class="hint">This is the <b>full</b> transcript - every topic discussed is here, reconstructed into clean speaker turns from the verbatim recording (nothing dropped; only obvious speech-to-text garbles fixed). Skim the coloured callouts for takeaways; read the turns for detail.</p>
 </header>
+
+<section class="overview">
+  <h2>Summary</h2>
+  <p class="gist">Two or three sentences: what the session was about and how it ended.</p>
+  <div class="ov-grid">
+    <div><h3>✅ Agreed</h3><ul><li>A decision or agreement, and who made it.</li></ul></div>
+    <div><h3>💬 Discussed</h3><ul><li>A main topic, one line.</li></ul></div>
+    <div><h3>⭐ New &amp; important</h3><ul><li>A surprise, a risk, a number, a changed position.</li></ul></div>
+    <div><h3>➡️ Next steps</h3><ul><li><b>Name</b> - what, by when.</li></ul></div>
+  </div>
+  <div class="ov-who"><h3>Who said what</h3>
+    <ul><li><b>Firstname Lastname</b> (role): their main points and positions.</li></ul></div>
+</section>
 
 <!-- ===== 1 ===== -->
 <div class="section">1 · Section title</div>
