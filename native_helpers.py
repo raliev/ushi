@@ -21,6 +21,8 @@ def _cmd(binary: str, script: str) -> list[str] | None:
     if IS_WINDOWS:
         path = ROOT / script
         return [sys.executable, "-u", str(path)] if path.exists() else None
+    if not IS_MAC:          # the binaries in the repo are macOS builds; nothing for Linux yet
+        return None
     path = ROOT / binary
     return [str(path)] if path.exists() else None
 
@@ -36,10 +38,14 @@ def audio_cmd() -> list[str] | None:
 
 
 def screenshot_build_hint() -> str:
+    if not IS_WINDOWS and not IS_MAC:
+        return "not available on Linux yet"
     return "pip install mss pillow" if IS_WINDOWS else "run ./compile.sh"
 
 
 def audio_build_hint() -> str:
+    if not IS_WINDOWS and not IS_MAC:
+        return "not available on Linux yet"
     return "pip install soundcard" if IS_WINDOWS else "run ./build_audio_helper.sh"
 
 
