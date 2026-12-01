@@ -79,6 +79,7 @@
         'full screen': 'весь экран',
         'Recognizer console': 'Консоль распознавателя',
         'Close': 'Закрыть',
+        'Click to close': 'Нажмите, чтобы закрыть',
 
         // ── Projects & sessions ──
         'Projects': 'Проекты',
@@ -133,6 +134,12 @@
         'Stopping…': 'Остановка…',
         'Finishing the last phrase': 'Дописываю последнюю фразу',
         'Finalizing session': 'Завершение сессии',
+        'Stop now': 'Остановить сразу',
+        'Thinking': 'Размышление',
+        'Let the model think before answering': 'Модель размышляет перед ответом',
+        "Thinking models (Qwen3 and others) on llama.cpp, vLLM or SGLang. Off is much faster, and a long transcript can't run out of context while the model thinks.": 'Модели с размышлением (Qwen3 и другие) на llama.cpp, vLLM или SGLang. Без размышления намного быстрее, и длинной расшифровке не грозит нехватка контекста, пока модель думает.',
+        'Stopping now': 'Останавливаю сразу',
+        "Don't wait for the phrases still queued, the rest of the frames and their text: keep what is transcribed so far and save": 'Не ждать фраз в очереди, оставшихся кадров и их текста: сохранить то, что уже распознано',
         'Transcribing the remaining speech': 'Распознаю оставшуюся речь',
         'then speakers are assigned': 'затем будут определены спикеры',
         'Stop (same as Ctrl+C)': 'Остановить (как Ctrl+C)',
@@ -678,10 +685,11 @@
         [/^Not an audio file this app can read: (.+)$/, 'Этот аудиофайл не поддерживается: $1'],
         [/^Can't read (.+?): (.+)$/, 'Не удалось прочитать $1: $2'],
         [/^CUDA is not usable \((.+)\); recognizing on the CPU$/, 'CUDA недоступна ($1); распознавание на CPU'],
+        [/^picture filter is off: (.+)$/, 'фильтр кадров отключён: $1'],
         [/^screenshot text recognition is off: (.+)$/, (e) => `распознавание текста на скриншотах отключено: ${tr(e)}`],
         // "where: message" error toasts from the recognizer (main.py events "error")
-        [/^(GPU|app audio|transcription|OCR|screenshots|audio_helper): (.+)$/, (w, m) =>
-          `${({ 'app audio': 'звук приложения', transcription: 'распознавание', screenshots: 'скриншоты' })[w] || w}: ${tr(m)}`],
+        [/^(GPU|app audio|transcription|OCR|screenshots|audio_helper|frames): (.+)$/, (w, m) =>
+          `${({ 'app audio': 'звук приложения', transcription: 'распознавание', screenshots: 'скриншоты', frames: 'кадры' })[w] || w}: ${tr(m)}`],
         // visibility
         [/^Hid (\d+) similar lines$/, 'Скрыто похожих строк: $1'],
         [/^Hid (.+) that look alike$/, (s) => `Скрыты похожие: ${s

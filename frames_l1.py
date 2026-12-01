@@ -37,6 +37,12 @@ CLASSES = {
 }
 
 
+def _features(out):
+    """transformers 4.x returns the projected embedding itself; 5.x an output object that
+    carries it in pooler_output."""
+    return out if hasattr(out, "norm") else out.pooler_output
+
+
 class ClipFilter(FrameFilter):
     def __init__(self, model_name: str = DEFAULT_MODEL, face_drop: float = 0.6, dup_sim: float = 0.92,
                  near_sim: float = 0.85, depth: int = 12, background: bool = True, device: str | None = None):
@@ -50,7 +56,8 @@ class ClipFilter(FrameFilter):
         self.near_sim = near_sim
         self.recent: deque = deque(maxlen=depth)   # (scene_id, embedding)
         self.device = device
-        self.ready = threading.Event()
+        self.ready = threading.Event()      # the model works
+        self.settled = threading.Event()    # loaded or failed: nothing to wait for any more
         self.failed = None
         self.stats = {"checked": 0, "faces": 0, "dups": 0, "ms": 0.0}
         if background:
@@ -77,7 +84,7 @@ class ClipFilter(FrameFilter):
                 owners += [cls] * len(ps)
             with torch.no_grad():
                 t = self.proc(text=prompts, return_tensors="pt", padding=True).to(self.device)
-                te = self.model.get_text_features(**t)
+                te = _features(self.model.get_text_features(**t))
             self.text = te / te.norm(dim=-1, keepdim=True)
             self.owners = owners
             self.ready.set()
@@ -86,6 +93,10 @@ class ClipFilter(FrameFilter):
         except Exception as e:
             self.failed = str(e)
             print(f"[frames] Level 1 disabled, model failed to load: {e}", file=sys.stderr)
+            from events import events
+            events.emit("error", where="frames", message=f"picture filter is off: {e}")
+        finally:
+            self.settled.set()
 
     def embed(self, image_bgr: np.ndarray) -> tuple[np.ndarray, dict]:
         """(unit embedding, {class: probability})."""
@@ -94,7 +105,7 @@ class ClipFilter(FrameFilter):
         rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
         with torch.no_grad():
             px = self.proc(images=rgb, return_tensors="pt").to(self.device)
-            ie = self.model.get_image_features(**px)
+            ie = _features(self.model.get_image_features(**px))
             ie = ie / ie.norm(dim=-1, keepdim=True)
             logits = (self.model.logit_scale.exp() * ie @ self.text.T).softmax(dim=-1)[0].cpu().numpy()
         probs: dict[str, float] = {}

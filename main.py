@@ -60,6 +60,12 @@ app_queue: queue.Queue[np.ndarray] = queue.Queue()     # second channel in app+m
 transcribe_queue: queue.Queue = queue.Queue()      # items: (t_start, audio, label)
 embed_queue: queue.Queue = queue.Queue()            # items: (t_start, t_end, audio)
 stop_event = threading.Event()
+# "Stop now" (STOP NOW on stdin, or a second Ctrl+C): skip what a normal stop still waits for
+# (queued phrases, the rest of the phrase being transcribed, frames, frame OCR, embeddings).
+# What is already transcribed is kept and saved as usual.
+abort_event = threading.Event()
+resume_at: float | None = None   # earliest speech dropped by a stop-now (seconds, like t_start)
+stop_asked = threading.Event()   # the user asked to stop (stop_event is also set by the end of a file)
 screenshot_dir: Path | None = None
 ocr_queue: queue.Queue[str] = queue.Queue()
 frame_ocr_queue: queue.Queue = queue.Queue()   # (path, frame id): after the screenshots
@@ -275,7 +281,11 @@ def video_frames_worker(path: Path, start: float, end: float | None, interval: f
     so AUTO OFF / ON resumes there)."""
     begin = file_pos if begin is None else begin
     if live_frames is not None:
-        live_frames.wait_ready()
+        # The picture filter's model (loaded or failed); a stop doesn't wait for it.
+        while not live_frames.wait_ready(0.2) and not halt.is_set() and not abort_event.is_set():
+            pass
+        if halt.is_set() or abort_event.is_set():
+            return
     tmp_dir = screenshot_dir / ".frames"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -438,6 +448,26 @@ LANG_RECHECK_INTERVAL = 200 # words between periodic re-checks
 LANG_WINDOW = 300           # sliding window size for re-checks
 
 
+def note_dropped(t: float):
+    global resume_at
+    t = float(t)        # ASR times can be numpy floats
+    resume_at = t if resume_at is None else min(resume_at, t)
+
+
+def request_stop(now: bool = False):
+    """STOP: finish the work in flight, then save. A second request (or now=True) stops now."""
+    if now or stop_asked.is_set():
+        if not abort_event.is_set():
+            print("\nStopping now: skipping the remaining work...")
+            abort_event.set()
+            events.emit("status", state="finalizing", detail="Stopping now")
+    else:
+        print("\nStopping...")
+        events.emit("status", state="stopping")
+    stop_asked.set()
+    stop_event.set()
+
+
 def transcription_worker(asr_engine, output_file, session_data, enable_diarization, lang_mode):
     """Daemon thread: transcribe speech segments and stream results to console."""
     # Language state
@@ -460,6 +490,11 @@ def transcription_worker(asr_engine, output_file, session_data, enable_diarizati
             break
 
         seg_t_start, segment_audio, label = item
+        if abort_event.is_set():        # stop now: not transcribed, the resume point goes back
+            note_dropped(seg_t_start)
+            transcribe_queue.task_done()
+            events.emit("chunk_done", t=round(seg_t_start, 2), queued=transcribe_queue.qsize())
+            continue
         tag = f"[{label}] " if label else ""
         # app+mic mode: only the app channel ("Them") goes to diarization; "Me" is known
         diarize_this = enable_diarization and label != "Me"
@@ -538,6 +573,10 @@ def transcription_worker(asr_engine, output_file, session_data, enable_diarizati
                                 t_start=seg_t_start + w.start,
                                 t_end=seg_t_start + w.end,
                             ))
+                if abort_event.is_set():    # stop now: keep what this phrase has so far
+                    if seg.end < duration - 0.5:
+                        note_dropped(seg_t_start + seg.end)
+                    break
 
             if has_text:
                 sys.stdout.write("\n")
@@ -616,8 +655,10 @@ def embed_worker(embedder, session_data):
             embed_queue.task_done()
             break
         t_start, t_end, audio = item
-        count += 1
         try:
+            if abort_event.is_set():
+                continue                # finally: task_done
+            count += 1
             vector = embedder.embed(audio)
             session_data["windows"].append(EmbeddingWindow(
                 vector=vector, t_start=t_start, t_end=t_end,
@@ -864,6 +905,8 @@ def ocr_worker():
             continue
 
         try:
+            if frame_id is not None and abort_event.is_set():
+                continue                # stop now: frames keep no text
             if not Path(image_path).exists():
                 print(f"[OCR skip] file not found: {image_path}", file=sys.stderr)
                 continue
@@ -1198,7 +1241,7 @@ def main():
             while True:
                 line = sys.stdin.readline()
                 cmd = line.strip().upper()
-                if not line or cmd == "STOP":
+                if not line or cmd.startswith("STOP"):
                     print("Cancelled before recording started.")
                     sys.exit(0)
                 if cmd == "GO":
@@ -1269,9 +1312,7 @@ def main():
 
     # SIGINT handler
     def on_sigint(signum, frame):
-        print("\nStopping...")
-        events.emit("status", state="stopping")
-        stop_event.set()
+        request_stop()          # a second Ctrl+C stops now
 
     signal.signal(signal.SIGINT, on_sigint)
 
@@ -1494,9 +1535,8 @@ def main():
                         set_auto_stop(float(cmd.split()[1]))
                     except ValueError:
                         pass
-                elif cmd == "STOP":
-                    events.emit("status", state="stopping")
-                    stop_event.set()
+                elif cmd in ("STOP", "STOP NOW"):
+                    request_stop(now=cmd == "STOP NOW")
         threading.Thread(target=control_reader, daemon=True).start()
     what = {"mic": "default microphone", "app": f"app audio of {source_arg}",
             "app+mic": f"app audio of {source_arg} [Them] + default microphone [Me]",
@@ -1519,8 +1559,11 @@ def main():
         if player_proc is not None:
             player_proc.terminate()
         if video_halt[0] is not None:
-            # Let it take the frames up to where the audio got (it stops there by itself).
-            video_halt[1].join(timeout=300)
+            # Let it take the frames up to where the audio got (it stops there by itself),
+            # unless it's stop now.
+            deadline = time.monotonic() + 300
+            while video_halt[1].is_alive() and not abort_event.is_set() and time.monotonic() < deadline:
+                video_halt[1].join(timeout=0.2)
             video_halt[0].set()
         if app_proc is not None:
             app_proc.terminate()
@@ -1534,7 +1577,8 @@ def main():
         if stream is not None:
             stream.stop()
             stream.close()
-        events.emit("status", state="finalizing", detail="Transcribing remaining speech")
+        events.emit("status", state="finalizing",
+                    detail="Stopping now" if abort_event.is_set() else "Transcribing remaining speech")
         # Signal workers to finish (sentinel after all real items)
         transcribe_queue.put(None)
         transcribe_queue.join()
@@ -1604,8 +1648,9 @@ def main():
         print(f"Transcript saved to: {output_path}")
         if source_kind == "file":
             # Where to pick up after an interrupted run: --start <position>
-            done = vad_pos >= len(file_audio) / SAMPLE_RATE - 0.05
-            pos = range_start + vad_pos
+            got = vad_pos if resume_at is None else min(vad_pos, resume_at)
+            done = got >= len(file_audio) / SAMPLE_RATE - 0.05
+            pos = range_start + got
             print(f"Processed {media_file.fmt_time(range_start)} - {media_file.fmt_time(pos)}"
                   f"{' (complete)' if done else f' (stopped early; resume with --start {pos:.1f})'}")
             events.emit("source_done", start=round(range_start, 2), position=round(pos, 2), complete=done)

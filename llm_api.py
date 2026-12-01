@@ -105,7 +105,7 @@ def config(settings: dict | None = None, chat: bool = False) -> dict:
         key = ""    # a provider's key goes to that provider only; other hosts: the "custom" provider
     return {"provider": provider, "base_url": base_url,
             "model": (chat and (s.get("api_chat_model") or "").strip()) or (s.get("api_model") or "").strip() or p["model"],
-            "key": key}
+            "key": key, "thinking": s.get("api_thinking") is not False}
 
 
 def local_provider(provider: str) -> bool:
@@ -147,7 +147,7 @@ def public(settings: dict) -> dict:
                     "key": mask(k) if k else "", "env_key": bool(env_key(pid)), "local": bool(p.get("local"))}
     return {"providers": out, "provider": settings.get("api_provider") or "gemini",
             "model": settings.get("api_model") or "", "chat_model": settings.get("api_chat_model") or "",
-            "base_url": settings.get("api_base_url") or ""}
+            "base_url": settings.get("api_base_url") or "", "thinking": settings.get("api_thinking") is not False}
 
 
 # ── Calls ────────────────────────────────────────────────────────────────────
@@ -158,7 +158,12 @@ def client(cfg: dict, timeout: float = 900):
 
 
 def _kwargs(cfg: dict) -> dict:
-    return {"max_tokens": MAX_OUTPUT} if cfg["provider"] == "anthropic" else {}
+    kw: dict = {"max_tokens": MAX_OUTPUT} if cfg["provider"] == "anthropic" else {}
+    if cfg.get("thinking") is False and local_provider(cfg["provider"]):
+        # Chat templates with a thinking switch (Qwen3 and others) on llama.cpp --jinja, vLLM,
+        # SGLang. Hosted APIs may reject unknown fields: local servers and custom hosts only.
+        kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    return kw
 
 
 def stream(cfg: dict, messages: list[dict], on_delta=None, on_reasoning=None, info: dict | None = None) -> str:
@@ -169,18 +174,22 @@ def stream(cfg: dict, messages: list[dict], on_delta=None, on_reasoning=None, in
     if why:
         raise RuntimeError(why)
     parts = []
+    thought, finish = 0, None
     resp = client(cfg).chat.completions.create(model=cfg["model"], messages=messages, stream=True, **_kwargs(cfg))
     answered = False
     for chunk in resp:
         if not getattr(chunk, "choices", None):
             continue
         answered = True
-        if info is not None and getattr(chunk.choices[0], "finish_reason", None):
-            info["finish_reason"] = chunk.choices[0].finish_reason
+        if getattr(chunk.choices[0], "finish_reason", None):
+            finish = chunk.choices[0].finish_reason
+            if info is not None:
+                info["finish_reason"] = finish
         delta = chunk.choices[0].delta
-        if on_reasoning:
-            r = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
-            if isinstance(r, str) and r:
+        r = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+        if isinstance(r, str) and r:
+            thought += len(r)
+            if on_reasoning:
                 on_reasoning(r)
         d = delta.content or ""
         if d:
@@ -191,8 +200,23 @@ def stream(cfg: dict, messages: list[dict], on_delta=None, on_reasoning=None, in
     if not answered:
         raise RuntimeError(NOT_OPENAI)
     if not text.strip():
-        raise RuntimeError("The model returned an empty answer")
+        raise RuntimeError(_empty_reason(cfg, thought, finish))
     return text
+
+
+def _empty_reason(cfg: dict, thought: int, finish: str | None) -> str:
+    """Why a reply came back with no text, in words that point at the fix."""
+    end = {"length": "it ran out of room (finish: length)", None: "the stream ended without a finish reason",
+           }.get(finish, f"finish: {finish}")
+    if not thought:
+        return f"The model returned an empty answer ({end})"
+    msg = f"The model only thought ({thought:,} chars) and never wrote the answer: {end}"
+    if finish == "length" or finish is None:
+        msg += (". On a local server the context (llama.cpp -c / --ctx-size) has to hold the request, "
+                "the thinking and the whole answer")
+    if local_provider(cfg["provider"]) and cfg.get("thinking") is not False:
+        msg += ". Turning thinking off in AI settings avoids this"
+    return msg
 
 
 def test(cfg: dict) -> dict:
@@ -235,5 +259,7 @@ def explain(e: Exception) -> str:
         return "Could not reach the API host (internet connection, or the base URL; is the local server running?)"
     if name == "RateLimitError" or " 429" in msg:
         return f"Rate limit or quota exceeded: {msg[:200]}"
+    if name == "RuntimeError":     # ours (stream, problem): already written for people
+        return msg
     return f"{name}: {msg[:300]}"
 

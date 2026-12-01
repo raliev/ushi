@@ -82,6 +82,11 @@ function toast(text, level = 'info', ms = 4200, action = null) {
   el.innerHTML = (level === 'ok' ? '<svg viewBox="0 0 20 20" class="ico"><path d="M5 10.5l3 3 7-7"/></svg>' : '') + `<span>${esc(text)}</span>`
     + (action ? `<button class="toast-act">${esc(action.label)}</button>` : '');
   if (action) el.querySelector('.toast-act').onclick = () => { el.remove(); action.fn(); };
+  if (level === 'error') {     // a click closes it (long-lived ones would otherwise sit there)
+    el.title = 'Click to close';
+    el.style.cursor = 'pointer';
+    el.addEventListener('click', e => { if (!e.target.closest('.toast-act')) el.remove(); });
+  }
   $('#toasts').appendChild(el);
   setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, ms);
 }
@@ -418,9 +423,11 @@ function renderControlStrip() {
   if (r.state === 'stopping' || r.state === 'finalizing') {
     el.innerHTML = `
       <button class="stop-btn busy" disabled><span class="spin-w dark"></span>Stopping…</button>
-      <div><div class="state-title">${r.state === 'stopping' ? 'Finishing the last phrase' : 'Finalizing session'}</div>
+      ${r.stop_now ? '' : `<button class="ghost-btn" id="stopNowBtn" title="Don't wait for the phrases still queued, the rest of the frames and their text: keep what is transcribed so far and save">Stop now</button>`}
+      <div><div class="state-title">${r.stop_now ? 'Stopping now' : r.state === 'stopping' ? 'Finishing the last phrase' : 'Finalizing session'}</div>
         <div class="state-sub">${esc(r.detail || 'Transcribing the remaining speech')}${r.diarization ? ' · then speakers are assigned' : ''}</div></div>
       <div class="spacer"></div><div class="state-sub">${esc(r.project)} · ${esc(sidLabel(r.sid))}</div>`;
+    if ($('#stopNowBtn')) $('#stopNowBtn').onclick = stopNow;
     return;
   }
   // listening
@@ -968,6 +975,12 @@ async function stopRecording() {
   st.recorder = { ...st.recorder, state: 'stopping', detail: 'Stopping' };
   renderControl();
   try { await api('POST', '/api/record/stop'); } catch (e) { fail(e); }
+}
+async function stopNow() {
+  if (!['stopping', 'finalizing'].includes(st.recorder.state)) return;
+  st.recorder = { ...st.recorder, stop_now: true, state: 'finalizing', detail: 'Stopping now' };
+  renderControl();
+  try { await api('POST', '/api/record/stop', { now: true }); } catch (e) { fail(e); }
 }
 async function toggleMute() {
   const muted = !st.recorder.muted;
@@ -2124,6 +2137,8 @@ function aiPicker(a, { chat = false } = {}) {
           <div class="help"><span id="aiTestRes" class="check-res"></span>${chat ? '' : ' Beautify and chat use this model.'}</div></div></div>
         ${chat ? `<div class="frow"><label>Chat model</label><div><input class="field" id="aiChatModel" list="aiModels">
           <div class="help">Empty: the Beautify model. Test lists the provider's models.</div></div></div>` : ''}
+        <div class="frow ai-think"><label>Thinking</label><div><label class="switch" style="padding-top:5px"><input type="checkbox" id="aiThink"><span class="knob"></span>Let the model think before answering</label>
+          <div class="help">Thinking models (Qwen3 and others) on llama.cpp, vLLM or SGLang. Off is much faster, and a long transcript can't run out of context while the model thinks.</div></div></div>
         <div class="help ai-note">With an API, Beautify is one pass over the transcript and the screenshots' text (no images, no tools); chat sees the transcript and your notes.</div>
       </div>`;
   const mount = root => {
@@ -2146,12 +2161,15 @@ function aiPicker(a, { chat = false } = {}) {
         $('#aiChatModel', root).value = same ? (a.chat_model || '') : '';
         $('#aiChatModel', root).placeholder = 'Same as Beautify';
       }
+      $('.ai-think', root).classList.toggle('hidden', !p.local);
+      $('#aiThink', root).checked = a.thinking !== false;
       $('#aiModels', root).innerHTML = '';
       $('#aiTestRes', root).textContent = '';
       if (p.local && p.base_url && !same) $('#aiTest', root).click();   // list the installed models
     };
     const form = () => ({ engine: sel.engine, provider: sel.provider, api_key: $('#aiKey', root).value.trim(),
       base_url: $('#aiBase', root).value.trim(), model: $('#aiModel', root).value.trim(),
+      ...(P[sel.provider].local ? { thinking: $('#aiThink', root).checked } : {}),
       ...(chat ? { chat_model: $('#aiChatModel', root).value.trim() } : {}) });
     $$('.ai-card', root).forEach(c => c.onclick = () => {
       if (c.dataset.id === 'claude') sel.engine = 'claude'; else { sel.engine = 'api'; sel.provider = c.dataset.id; }
@@ -2415,7 +2433,9 @@ async function handle(m) {
     case 'external':
       if (m.project === st.project) { st.external = { files: m.files, speakers: m.speakers }; renderExternal(); }
       break;
-    case 'toast': toast(m.text, m.level || 'info'); break;
+    // Recognizer errors (a missing library, a model that failed to load) carry details worth
+    // reading: keep them up for a while.
+    case 'toast': toast(m.text, m.level || 'info', m.level === 'error' ? 30000 : undefined); break;
     case 'projects_changed': onProjectsChanged(m); break;
     case 'download': onDownload(m); break;
   }

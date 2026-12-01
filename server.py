@@ -139,6 +139,7 @@ class Recorder:
         self.source_progress: dict | None = None    # file: {"done", "total", "offset", "pos" (in the file), "paused"}
         self.source_done: dict | None = None        # file: {"start", "position", "complete"} when it ended
         self.stop_requested = False                 # Stop was pressed (not a crash)
+        self.stop_now = False                       # ... then "Stop now": skipping the remaining work
         self.session_start: datetime | None = None
         # speech = seconds of the phrase being recorded (None = silence);
         # current = chunk Whisper is working on; pending = chunks waiting in the queue
@@ -158,7 +159,7 @@ class Recorder:
             "minutes": self.options.get("minutes"),
             "source": self.options.get("source") or "mic", "source_app": self.options.get("source_app") or "",
             "source_name": self.options.get("source_name") or "", "source_progress": self.source_progress,
-            "source_done": self.source_done,
+            "source_done": self.source_done, "stop_now": self.stop_now,
         }
 
     def live_session(self) -> dict:
@@ -315,9 +316,19 @@ class Recorder:
             await self._send(f"MINUTES {minutes}")
         hub.emit({"type": "recorder", **self.snapshot()})
 
-    async def stop(self):
+    async def stop(self, now: bool = False):
+        """Stop: finish the phrases and frames in flight, then save. now=True (also while a
+        normal stop is under way): skip them, keeping what is already transcribed."""
         if not self.active:
             return
+        if now:
+            self.stop_requested = self.stop_now = True
+            await self._send("STOP NOW")
+            if self.state in ("loading", "ready", "listening", "stopping"):
+                self.set_state("finalizing", "Stopping now")
+            return
+        if self.stop_requested:
+            return              # a second SIGINT would mean "stop now" to the recognizer
         self.stop_requested = True
         self.interrupt()
         if self.state in ("loading", "ready", "listening"):
@@ -1224,6 +1235,8 @@ async def ai_set(data: dict = Body(...)):
             _err(ValueError("Unknown provider"))
         upd.update(api_provider=provider, api_model=(data.get("model") or "").strip(),
                    api_base_url=llm_api.normalize_base_url(provider, data.get("base_url") or ""))
+        if "thinking" in data:
+            upd["api_thinking"] = bool(data["thinking"])
         if "chat_model" in data:
             upd["api_chat_model"] = (data.get("chat_model") or "").strip()
         elif provider != settings.get("api_provider"):
@@ -1874,8 +1887,8 @@ async def record_start(data: dict = Body(...)):
 
 
 @app.post("/api/record/stop")
-async def record_stop():
-    await recorder.stop()
+async def record_stop(data: dict = Body(default={})):
+    await recorder.stop(now=bool(data.get("now")))
     return recorder.snapshot()
 
 
