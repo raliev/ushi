@@ -36,10 +36,14 @@ def audio_cmd() -> list[str] | None:
 
 
 def screenshot_build_hint() -> str:
+    if not IS_WINDOWS and not IS_MAC:
+        return "not available on Linux yet"
     return "pip install mss pillow" if IS_WINDOWS else "run ./compile.sh"
 
 
 def audio_build_hint() -> str:
+    if not IS_WINDOWS and not IS_MAC:
+        return "not available on Linux yet"
     return "pip install soundcard" if IS_WINDOWS else "run ./build_audio_helper.sh"
 
 

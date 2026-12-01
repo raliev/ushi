@@ -3039,7 +3039,8 @@ $('#docFrame').addEventListener('load', () => {
     st.settings = s.settings; st.recorder = s.recorder; st.claude = s.claude; st.models = s.models;
     st.ai = s.ai; st.bundledPython = s.bundled_python;
     if (s.recorder.pipeline) st.pipeline = s.recorder.pipeline;
-    if (!s.helper) toast(s.platform === 'win32' ? 'Screenshots are off - pip install mss pillow'
+    // Linux has no screenshot / hotkey helper yet: nothing to fix there
+    if (!s.helper && s.platform !== 'linux') toast(s.platform === 'win32' ? 'Screenshots are off - pip install mss pillow'
       : 'screenshot_helper binary is missing - run ./compile.sh', 'error', 8000);
     await loadProjects();
     if (st.project) await selectProject(st.project);

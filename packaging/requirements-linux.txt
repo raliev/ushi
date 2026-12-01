@@ -1,0 +1,29 @@
+# Linux x64 (packaging/build_app_linux.sh). PyTorch is installed first from its CPU index (the PyPI
+# build brings ~3 GB of CUDA libraries); Whisper on an NVIDIA GPU goes through CTranslate2, which
+# only needs cuBLAS (GPU=1, see requirements.txt).
+faster-whisper>=1.2.1
+ctranslate2>=4.8.4
+onnx-asr[cpu,hub]>=0.12.0
+onnxruntime>=1.31.1
+silero-vad>=6.0
+sounddevice>=0.5.6
+numpy>=2.0
+easyocr>=1.7.2
+opencv-python-headless>=5.0
+scipy>=1.18
+scikit-image>=0.26
+scikit-learn>=1.9
+speechbrain>=1.1.2
+transformers>=5.21
+huggingface-hub>=1.0
+pillow>=13.0
+filelock>=4.2.1
+fastapi>=0.162
+uvicorn[standard]>=0.54
+python-multipart>=0.0.32
+openai>=3.0
+google-genai>=1.0
+# YouTube / stream downloads (batch.py): [default] brings yt-dlp-ejs (YouTube's challenge solver),
+# [deno] the JavaScript runtime it runs in (in this Python's scripts folder, where yt-dlp looks)
+yt-dlp[default,deno]>=2026.10.21
+imageio-ffmpeg>=0.6.0

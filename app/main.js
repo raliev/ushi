@@ -31,6 +31,9 @@ const BUNDLED_MODELS = path.join(RES, 'models');
 const LEGACY_USER_DATA = path.join(app.getPath('appData'), 'Voice Rec');
 if (fs.existsSync(LEGACY_USER_DATA)) app.setPath('userData', LEGACY_USER_DATA);
 const CONFIG = path.join(app.getPath('userData'), 'config.json');
+// AppImage: Ubuntu 23.10+ forbids the unprivileged namespaces Chromium's sandbox needs, and an
+// AppImage can't carry the setuid helper; the window only shows the app's own local server.
+if (process.platform === 'linux' && process.env.APPIMAGE) app.commandLine.appendSwitch('no-sandbox');
 
 let server = null;        // server.py child process
 let serverUrl = null;

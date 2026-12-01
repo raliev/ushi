@@ -19,13 +19,15 @@ The easiest way is the app: the web UI in its own window, with Python and all de
 | macOS, Apple Silicon | `ushi-<version>-arm64-none-models.dmg` | macOS 14+ |
 | macOS, Intel | `ushi-<version>-x64-none-models.dmg` | macOS 14+ |
 | Windows | `ushi-Setup-<version>-x64.exe` | Windows 10/11 |
+| Linux (x64) | `ushi-<version>-x86_64.AppImage` | glibc 2.35+ (Ubuntu 22.04+), `libportaudio2` |
 
 - **Models** are not inside: each one is downloaded on first use, with progress on screen; after that everything works offline.
 - **AI for Beautify and chat**: on first launch the app asks what to use -- [Claude Code](https://claude.com/claude-code) or an LLM API (Gemini, OpenAI, Anthropic, OpenRouter or any OpenAI-compatible server (DeepSeek, ...), including local Ollama and LM Studio). Recognition is always local.
 - **The builds aren't notarized / code-signed by Apple or Microsoft.** macOS (from 1.4.1 every version is signed with the same certificate, so permissions granted once survive updates): open the app the first time via right-click → **Open** (macOS 15+: System Settings → Privacy & Security → **Open Anyway**), or run `xattr -cr /Applications/ushi.app`. Windows: SmartScreen says "Windows protected your PC" -- **More info** → **Run anyway**.
+- **Linux**: `chmod +x ushi-*.AppImage` and run it (if it complains about FUSE: `sudo apt install libfuse2`). It transcribes the microphone, audio / video files and the Batch queue, and does Beautify, Summary, Facts and chat; global hotkeys, screenshots, screen auto frames and an app's audio are not available on Linux yet.
 - **Permissions** (macOS): Microphone, Screen Recording (screenshots), Accessibility (selected text capture) and, for an app's audio, System Audio Recording. **Help** in the app has shortcuts to these settings.
 
-To run from source instead, see [Setup](#setup); to build the app yourself, [macOS app](#macos-app) and [Windows](#windows).
+To run from source instead, see [Setup](#setup); to build the app yourself, [macOS app](#macos-app), [Windows](#windows) and `packaging/build_app_linux.sh` (Linux).
 
 ## Features
 
