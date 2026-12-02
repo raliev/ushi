@@ -3,7 +3,9 @@
 Every provider is spoken to over the OpenAI-compatible chat-completions protocol
 (the openai SDK with a base URL): OpenAI, Gemini, Anthropic and OpenRouter offer
 such an endpoint, and so do local servers: Ollama, LM Studio, or any other ("custom":
-vLLM, llama.cpp server, a corporate gateway).
+vLLM, llama.cpp server, a corporate gateway). There can be several of those: each is an
+endpoint with its own name, host, model and key ("custom", "custom-2", ...; settings
+api_endpoints), and one of them is chosen like any other provider.
 
 API keys are kept out of settings.json, in .webui/secrets.json (mode 600);
 the usual environment variables (GEMINI_API_KEY, OPENAI_API_KEY, ...) work too.
@@ -34,6 +36,7 @@ PROVIDERS = {
     "custom": {"name": "Other (OpenAI-compatible)", "base_url": "", "model": "", "env": (),
                "key_url": "", "local": True},
 }
+NEW = "new"   # the "add an OpenAI-compatible endpoint" card
 SECRETS = S.WEBUI_DIR / "secrets.json"
 MAX_OUTPUT = 32000   # Anthropic requires max_tokens; a full annotated transcript is long
 
@@ -73,6 +76,46 @@ def mask(key: str) -> str:
     return f"{key[:4]}…{key[-4:]}" if len(key) > 12 else ("•" * len(key))
 
 
+# ── OpenAI-compatible endpoints ─────────────────────────────────────────────
+
+def is_custom(provider: str) -> bool:
+    return provider == "custom" or provider.startswith("custom-")
+
+
+def _host_name(url: str) -> str:
+    host = urlsplit(url if "://" in url else "http://" + url).hostname or url
+    return host.removeprefix("api.").removeprefix("www.")
+
+
+def endpoints(settings: dict | None = None) -> dict:
+    """{id: {name, base_url, model, chat_model, thinking}} of the OpenAI-compatible endpoints."""
+    s = settings or S.load_settings()
+    eps = {k: dict(v) for k, v in (s.get("api_endpoints") or {}).items() if is_custom(k) and isinstance(v, dict)}
+    if "custom" not in eps and s.get("api_provider") == "custom" and s.get("api_base_url"):
+        # Before there were several: the one "custom" endpoint lived in api_base_url / api_model
+        eps["custom"] = {"name": _host_name(s["api_base_url"]), "base_url": s["api_base_url"],
+                         "model": s.get("api_model") or "", "chat_model": s.get("api_chat_model") or "",
+                         "thinking": s.get("api_thinking") is not False}
+    return eps
+
+
+def new_endpoint_id(settings: dict) -> str:
+    eps = endpoints(settings)
+    if "custom" not in eps:
+        return "custom"
+    n = 2
+    while f"custom-{n}" in eps:
+        n += 1
+    return f"custom-{n}"
+
+
+def provider_name(provider: str, settings: dict | None = None) -> str:
+    if is_custom(provider):
+        ep = endpoints(settings).get(provider) or {}
+        return ep.get("name") or _host_name(ep.get("base_url") or "") or PROVIDERS["custom"]["name"]
+    return PROVIDERS.get(provider, PROVIDERS["custom"])["name"]
+
+
 # ── Configuration ────────────────────────────────────────────────────────────
 
 NOT_OPENAI = ("The server answered, but not in the OpenAI format: check the host (base URL). "
@@ -99,13 +142,16 @@ def config(settings: dict | None = None, chat: bool = False) -> dict:
     s = settings or S.load_settings()
     provider = s.get("api_provider") or "gemini"
     p = PROVIDERS.get(provider, PROVIDERS["custom"])
-    base_url = normalize_base_url(provider, s.get("api_base_url") or "") or p["base_url"]
+    # An OpenAI-compatible endpoint keeps its own host and models; api_* override them (Test)
+    ep = (endpoints(s).get(provider) or {}) if is_custom(provider) else {}
+    base_url = normalize_base_url(provider, s.get("api_base_url") or ep.get("base_url") or "") or p["base_url"]
     key = api_key(provider)
     if key and not p.get("local") and urlsplit(base_url).hostname != urlsplit(p["base_url"]).hostname:
         key = ""    # a provider's key goes to that provider only; other hosts: the "custom" provider
-    return {"provider": provider, "base_url": base_url,
-            "model": (chat and (s.get("api_chat_model") or "").strip()) or (s.get("api_model") or "").strip() or p["model"],
-            "key": key, "thinking": s.get("api_thinking") is not False}
+    model = ((chat and ((s.get("api_chat_model") or "").strip() or (ep.get("chat_model") or "").strip()))
+             or (s.get("api_model") or "").strip() or (ep.get("model") or "").strip() or p["model"])
+    thinking = ep.get("thinking") is not False if ep else s.get("api_thinking") is not False
+    return {"provider": provider, "base_url": base_url, "model": model, "key": key, "thinking": thinking}
 
 
 def local_provider(provider: str) -> bool:
@@ -130,7 +176,7 @@ def status(settings: dict, claude_found: bool) -> dict:
     if engine == "api":
         cfg = config(settings)
         why = problem(cfg)
-        label = f"{PROVIDERS.get(cfg['provider'], PROVIDERS['custom'])['name']} · {cfg['model'] or '?'}"
+        label = f"{provider_name(cfg['provider'], settings)} · {cfg['model'] or '?'}"
     else:
         why = "" if claude_found else "Claude Code (the claude CLI) is not installed"
         label = "Claude Code"
@@ -142,9 +188,19 @@ def public(settings: dict) -> dict:
     """Provider list and saved values for the setup dialog (keys masked)."""
     out = {}
     for pid, p in PROVIDERS.items():
+        if pid == "custom":
+            continue
         k = stored_key(pid)
         out[pid] = {"name": p["name"], "base_url": p["base_url"], "model": p["model"], "key_url": p["key_url"],
                     "key": mask(k) if k else "", "env_key": bool(env_key(pid)), "local": bool(p.get("local"))}
+    for pid, ep in endpoints(settings).items():
+        k = stored_key(pid)
+        out[pid] = {"name": provider_name(pid, settings), "base_url": ep.get("base_url") or "",
+                    "model": ep.get("model") or "", "chat_model": ep.get("chat_model") or "",
+                    "thinking": ep.get("thinking") is not False, "key_url": "", "key": mask(k) if k else "",
+                    "env_key": False, "local": True, "custom": True}
+    out[NEW] = {"name": PROVIDERS["custom"]["name"], "base_url": "", "model": "", "key_url": "", "key": "",
+                "env_key": False, "local": True, "custom": True, "new": True}
     return {"providers": out, "provider": settings.get("api_provider") or "gemini",
             "model": settings.get("api_model") or "", "chat_model": settings.get("api_chat_model") or "",
             "base_url": settings.get("api_base_url") or "", "thinking": settings.get("api_thinking") is not False}

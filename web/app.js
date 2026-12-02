@@ -29,6 +29,8 @@ const st = {
   notes: { text: '', dirty: false, path: '' },
   external: { files: [], speakers: [] },
   frames: { scenes: [], selection: null, stats: null, busy: false },
+  voices: null,           // the session's speakers by voice (GET …/speakers), null = none
+  voicesBusy: '',
   vis: { lines: new Set(), shots: new Set(), frames: new Set() },   // hidden items (left out of Beautify)
   starting: false,
 };
@@ -57,6 +59,7 @@ const ICON = {
   trash: '<svg viewBox="0 0 20 20" class="ico"><path d="M4 6h12M8 6V4.5h4V6M6 6l.7 9.6a1.5 1.5 0 0 0 1.5 1.4h3.6a1.5 1.5 0 0 0 1.5-1.4L14 6M8.5 9v5M11.5 9v5"/></svg>',
   pause: '<svg viewBox="0 0 20 20" class="ico"><path d="M7.5 5v10M12.5 5v10"/></svg>',
   play: '<svg viewBox="0 0 20 20" class="ico"><path d="M7 5l8 5-8 5z"/></svg>',
+  stop: '<svg viewBox="0 0 20 20" class="ico"><rect x="6" y="6" width="8" height="8" rx="1"/></svg>',
   open: '<svg viewBox="0 0 16 16" class="ico" style="width:14px;height:14px"><path d="M9 3h4v4M13 3L7.5 8.5M11 9.5V13H3V5h3.5"/></svg>',
   eye: '<svg viewBox="0 0 20 20" class="ico"><path d="M1.8 10S4.8 4.5 10 4.5 18.2 10 18.2 10 15.2 15.5 10 15.5 1.8 10 1.8 10z"/><circle cx="10" cy="10" r="2.6"/></svg>',
   similar: '<svg viewBox="0 0 20 20" class="ico"><path d="M5.6 6.5A11 11 0 0 0 2.5 10s2.5 4.5 7 4.5c1 0 1.9-.2 2.7-.5M8 5.7a7 7 0 0 1 1.5-.2c4.5 0 7 4.5 7 4.5a11.6 11.6 0 0 1-1.4 2M3.5 3.5l12 12"/><path d="M14.5 2.5h3v3M17.5 2.5l-3 3" /></svg>',
@@ -320,6 +323,7 @@ async function selectSession(sid, { quiet = false } = {}) {
   loadChat();
   loadFrames();
   loadInsights();
+  loadVoices();
 }
 
 async function reloadSession() {
@@ -331,6 +335,7 @@ async function reloadSession() {
     renderTranscript(); renderShots(); renderBeautify(); renderDoc();
     if (!recActive()) renderControl();
     loadFrames();
+    loadVoices();
   } catch (e) { /* ignore */ }
 }
 
@@ -1267,8 +1272,12 @@ function entryHtml(e, prev, isNew) {
   if (e.kind === 'selection') {
     return `<div class="row${nw}${hidCls('line', k)}" data-time="${esc(e.time)}" ${visAttr('line', k)}><span class="t">${esc(e.time)}</span><div class="body"><div class="sel-quote"><span class="k">Selected text</span>${esc(e.text)}</div></div>${k ? tools('line', k) : ''}</div>`;
   }
-  const cont = e.speaker != null && prev && prev.kind === 'speech' && prev.speaker === e.speaker;
-  const spk = e.speaker != null ? `<div class="spk" style="--sc:${speakerColor(e.speaker)}">${esc(speakerName(e.speaker))}</div>` : '';
+  const cont = e.speaker != null && prev && prev.kind === 'speech' && prev.speaker === e.speaker
+    && prev.speaker_guess === e.speaker_guess;
+  const n = e.speaker_n != null ? e.speaker_n : (typeof e.speaker === 'number' ? e.speaker : null);
+  const guess = e.speaker_guess ? `<span class="spk-guess" data-no-i18n>· ${esc(e.speaker_guess)}?</span>` : '';
+  const how = e.speaker_override ? ' title="Set for this line"' : (n != null && typeof e.speaker === 'string' ? ` title="Speaker ${n}, recognized by voice"` : '');
+  const spk = e.speaker != null ? `<div class="spk${n != null && st.voices && st.voices.available ? ' spk-click' : ''}${e.speaker_override ? ' spk-line' : ''}" style="--sc:${speakerColor(e.speaker)}"${n != null ? ` data-cluster="${n}"` : ''}${how}><span${typeof e.speaker === 'string' ? ' data-no-i18n' : ''}>${esc(speakerName(e.speaker))}</span>${guess}</div>` : '';
   return `<div class="row${e.speaker != null ? ' has-spk' : ''}${cont ? ' cont' : ''}${nw}${hidCls('line', k)}" data-time="${esc(e.time)}" ${visAttr('line', k)}><span class="t">${esc(e.time)}</span><div class="body">${spk}<p>${esc(e.text)}</p></div>${k ? tools('line', k) : ''}</div>`;
 }
 
@@ -2459,20 +2468,26 @@ async function openSettings() {
 $('#settingsBtn').onclick = openSettings;
 
 // ── AI provider (Beautify + chat): Claude Code or an LLM API ────────────────
+const hostOf = url => { try { return new URL(url).host; } catch (_) { return url || ''; } };
 // The AI picker (cards + key / host / model), shared by the first-run dialog and Settings.
 // chat: also offer a separate chat model for the API (Settings); else chat uses the Beautify model.
 function aiPicker(a, { chat = false } = {}) {
   const P = a.providers;
-  const sel = { engine: a.engine === 'claude' && !a.claude ? 'api' : a.engine, provider: a.provider };
+  const sel = { engine: a.engine === 'claude' && !a.claude ? 'api' : a.engine, provider: P[a.provider] ? a.provider : 'gemini' };
   const card = (id, title, sub, disabled) => `<button type="button" class="ai-card ${disabled ? 'off' : ''}" data-id="${id}" ${disabled ? 'disabled' : ''}><b>${esc(title)}</b><span>${sub}</span></button>`;
   const html = `
       <div class="ai-cards">
         ${card('claude', 'Claude Code', a.claude ? 'Installed · best results: sees screenshots, uses your MCP servers' : 'Not installed on this computer (<a href="https://claude.com/claude-code" target="_blank">get it</a>)', !a.claude)}
-        ${Object.entries(P).map(([id, p]) => card(id, p.name, p.key ? `Key saved (${esc(p.key)})` : p.env_key ? 'Key from environment' : id === 'custom' ? 'vLLM, llama.cpp, any OpenAI-style API' : p.local ? 'Runs on this computer · no key' : 'Needs an API key', false)).join('')}
+        ${Object.entries(P).map(([id, p]) => card(id, p.name,
+          p.new ? 'Add one: vLLM, llama.cpp, DeepSeek, DIAL, any OpenAI-style API'
+          : p.custom ? `${esc(hostOf(p.base_url))}${p.key ? ' · key saved' : ''}`
+          : p.key ? `Key saved (${esc(p.key)})` : p.env_key ? 'Key from environment' : p.local ? 'Runs on this computer · no key' : 'Needs an API key', false)).join('')}
       </div>
       <div class="ai-claude"><button type="button" class="ghost-btn small" id="aiClaudeTest">Test Claude Code</button>
         <span id="aiClaudeRes" class="check-res"></span></div>
       <div class="ai-api">
+        <div class="frow ai-name"><label>Name</label><div><input class="field" id="aiName" placeholder="e.g. DeepSeek, EPAM DIAL">
+          <div class="help">How this endpoint is shown in the list. <a href="#" id="aiDelEp">Remove this endpoint</a></div></div></div>
         <div class="frow"><label>API key</label><div><input class="field" id="aiKey" type="password" autocomplete="off">
           <div class="help" id="aiKeyHelp"></div></div></div>
         <div class="frow"><label>Host (base URL)</label><div><input class="field" id="aiBase">
@@ -2494,32 +2509,48 @@ function aiPicker(a, { chat = false } = {}) {
       $('.ai-claude', root).classList.toggle('hidden', isApi || !a.claude);
       if (!isApi) return;
       const p = P[sel.provider];
-      const same = sel.provider === a.provider;
+      // An OpenAI-compatible endpoint keeps its own host and models
+      const same = p.custom || sel.provider === a.provider;
+      const v = p.custom ? { base_url: p.base_url, model: p.model, chat_model: p.chat_model, thinking: p.thinking } : a;
+      $('.ai-name', root).classList.toggle('hidden', !p.custom);
+      $('#aiName', root).value = p.custom && !p.new ? p.name : '';
+      $('#aiDelEp', root).classList.toggle('hidden', !p.custom || !!p.new || sel.provider === a.provider);
       $('#aiKey', root).value = '';
       $('#aiKey', root).placeholder = p.key ? `Saved: ${p.key} - type to replace` : p.env_key ? 'Using the key from the environment' : p.local ? 'Optional for local servers' : 'Paste your API key';
       $('#aiKeyHelp', root).innerHTML = p.key_url ? `Get one at <a href="${p.key_url}" target="_blank">${esc(p.key_url.replace('https://', ''))}</a>. Stored on this computer only.` : 'Stored on this computer only.';
-      $('#aiBase', root).value = same ? a.base_url : '';
-      $('#aiBase', root).placeholder = p.base_url || 'http://localhost:11434/v1';
-      $('#aiModel', root).value = same ? a.model : '';
+      $('#aiBase', root).value = same ? v.base_url : '';
+      $('#aiBase', root).placeholder = p.custom ? 'https://api.deepseek.com/v1' : p.base_url || 'http://localhost:11434/v1';
+      $('#aiModel', root).value = same ? v.model : '';
       $('#aiModel', root).placeholder = p.model || 'model name';
       if (chat) {
-        $('#aiChatModel', root).value = same ? (a.chat_model || '') : '';
+        $('#aiChatModel', root).value = same ? (v.chat_model || '') : '';
         $('#aiChatModel', root).placeholder = 'Same as Beautify';
       }
       $('.ai-think', root).classList.toggle('hidden', !p.local);
-      $('#aiThink', root).checked = a.thinking !== false;
+      $('#aiThink', root).checked = v.thinking !== false;
       $('#aiModels', root).innerHTML = '';
       $('#aiTestRes', root).textContent = '';
-      if (p.local && p.base_url && !same) $('#aiTest', root).click();   // list the installed models
+      if (p.local && !p.custom && p.base_url && !same) $('#aiTest', root).click();   // list the installed models
     };
     const form = () => ({ engine: sel.engine, provider: sel.provider, api_key: $('#aiKey', root).value.trim(),
       base_url: $('#aiBase', root).value.trim(), model: $('#aiModel', root).value.trim(),
+      ...(P[sel.provider].custom ? { name: $('#aiName', root).value.trim() } : {}),
       ...(P[sel.provider].local ? { thinking: $('#aiThink', root).checked } : {}),
       ...(chat ? { chat_model: $('#aiChatModel', root).value.trim() } : {}) });
     $$('.ai-card', root).forEach(c => c.onclick = () => {
       if (c.dataset.id === 'claude') sel.engine = 'claude'; else { sel.engine = 'api'; sel.provider = c.dataset.id; }
       show();
     });
+    $('#aiDelEp', root).onclick = async ev => {
+      ev.preventDefault();
+      try {
+        await api('DELETE', `/api/ai/endpoints/${encodeURIComponent(sel.provider)}`);
+        delete P[sel.provider];
+        $(`.ai-card[data-id="${sel.provider}"]`, root)?.remove();
+        sel.provider = 'new'; show();
+        toast('Endpoint removed', 'ok');
+      } catch (e) { fail(e); }
+    };
     $('#aiClaudeTest', root).onclick = async () => {
       const el = $('#aiClaudeRes', root);
       el.className = 'check-res'; el.textContent = 'Asking Claude…';
@@ -2645,6 +2676,7 @@ function addLog(line) {
 
 function renderAll() {
   renderControl(); renderTranscript(); renderShots(); renderFrames(); renderBeautify(); renderDoc(); renderChat({ follow: false }); renderSessionMenu();
+  renderWhoBar();
 }
 
 // ── Batch queue: how many tasks are still in progress (badge on the Batch button) ──
@@ -2769,6 +2801,9 @@ async function handle(m) {
     case 'chat_message': onChatMessage(m); break;
     case 'chat_update': onChatUpdate(m); break;
     case 'embedding': break;
+    case 'speakers':
+      if (m.project === st.project && m.sid === st.sid && !st.voicesBusy) reloadSession();
+      break;
     case 'shot_deleted':
       if (m.project === st.project && m.sid === st.sid) removeShotLocal(m.path);
       break;
@@ -2937,6 +2972,223 @@ $('#extList').addEventListener('click', async e => {
   });
 }
 
+// ── Speakers by voice (voice bank: voicebank.py / voiceid.py) ─────────────
+const spkUrl = () => `${sessUrl()}/speakers`;
+const hasClusters = () => !!(st.session && !st.session.live
+  && (st.session.voices || st.session.entries.some(e => typeof e.speaker === 'number' || e.speaker_n != null)));
+const LEVEL = {
+  sure: { icon: '✓', title: 'Recognized by voice' },
+  manual: { icon: '✓', title: 'Confirmed by you' },
+  maybe: { icon: '?', title: 'Probably: confirm or correct' },
+  unknown: { icon: '', title: 'Not recognized' },
+};
+const fmtSpeech = sec => sec >= 60 ? `${Math.floor(sec / 60)}m ${String(Math.round(sec % 60)).padStart(2, '0')}s` : `${Math.round(sec)}s`;
+
+async function loadVoices() {
+  const want = key(st.project, st.sid);
+  if (!hasClusters()) { st.voices = null; renderWhoBar(); return; }
+  try {
+    const v = await api('GET', spkUrl());
+    if (key(st.project, st.sid) !== want) return;
+    st.voices = v.available ? v : null;
+    st.voicesKey = want;
+  } catch (_) { st.voices = null; }
+  renderWhoBar();
+  if (st.voices) $$('#transcript .spk[data-cluster]').forEach(el => el.classList.add('spk-click'));
+}
+
+function clusterLabel(c, e) {
+  const n = (st.voices.names || {})[c] || {};
+  if (n.name) return n.name;
+  if (e && e.merged_into) return `Speaker ${c}`;
+  return `Speaker ${c}`;
+}
+function clusterLevel(c) {
+  const e = st.voices.sidecar.clusters[c] || {};
+  if (e.manual || e.confirmed) return 'manual';
+  const n = (st.voices.names || {})[c] || {};
+  return n.name ? 'sure' : (n.guess ? 'maybe' : 'unknown');
+}
+
+// A name the evidence offers for an unnamed speaker (Beautify, Teams, a Who said it note): "Confirm all" accepts it
+function offeredName(e) {
+  if (!e || e.merged_into || e.unknown || (e.person && e.kind !== 'anonymous')) return '';
+  const s = (e.suggest_new || []).find(x => x.strength >= 0.5 && (x.kinds || []).some(k => ['beautify', 'teams', 'notes'].includes(k)));
+  return s ? s.name : '';
+}
+
+function renderWhoBar() {
+  const bar = $('#whoBar');
+  if (!bar) return;
+  const v = st.voicesKey === key(st.project, st.sid) && hasClusters() ? st.voices : null;
+  if (!v || !v.sidecar || !v.sidecar.clusters || !Object.keys(v.sidecar.clusters).length) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
+  const cl = v.sidecar.clusters;
+  // Biggest voices first; with many short pieces (over-split diarization) only the named,
+  // offered and talkative ones show, the rest behind "+N short"
+  const all = Object.keys(cl).sort((a, b) => (cl[b].speech || 0) - (cl[a].speech || 0) || a - b);
+  const shown = c => { const n = (v.names || {})[c] || {}; return n.name || n.guess || offeredName(cl[c]) || (cl[c].speech || 0) >= 20; };
+  const main = all.length > 14 ? all.filter((c, i) => i < 8 || shown(c)) : all;
+  const hiddenN = all.length - main.length;
+  const ids = st.whoAll ? all : main;
+  const pending = ids.some(c => (cl[c].person && !cl[c].confirmed && !cl[c].merged_into && cl[c].kind !== 'anonymous'
+    && ['sure', 'maybe'].includes(cl[c].level)) || (!cl[c].confirmed && offeredName(cl[c])));
+  const busy = st.voicesBusy;
+  bar.innerHTML = `<span class="who-title">Who spoke</span>`
+    + ids.map(c => {
+      const e = cl[c], lvl = clusterLevel(c), n = (v.names || {})[c] || {};
+      const label = clusterLabel(c, e);
+      const color = speakerColor(n.name || +c);
+      const offer = !n.name && !n.guess ? offeredName(e) : '';
+      const sub = e.merged_into ? `= Speaker ${e.merged_into}` : (n.guess ? `${n.guess}?` : offer ? `${offer}?` : (n.voice ? n.voice : ''));
+      return `<button class="who-chip lvl-${lvl}" data-cluster="${esc(c)}" style="--sc:${color}" title="${esc(LEVEL[lvl].title)}">
+        <span class="dot"></span><span class="who-name"${n.name ? ' data-no-i18n' : ''}>${esc(label)}</span>${sub ? `<span class="who-sub" data-no-i18n>${esc(sub)}</span>` : ''}
+        ${LEVEL[lvl].icon ? `<span class="who-lvl">${LEVEL[lvl].icon}</span>` : ''}<span class="who-sec">${esc(fmtSpeech(e.speech || 0))}</span></button>`;
+    }).join('')
+    + (hiddenN ? `<button class="ghost-btn small who-more" id="whoMore">${st.whoAll ? 'Show fewer' : `+${hiddenN} short`}</button>` : '')
+    + `<span class="who-actions"><button class="ghost-btn small" id="whoConfirmAll" ${busy || !pending ? 'disabled' : ''} title="${pending ? 'Accept every recognized name and teach the voice bank' : 'Nothing to confirm yet: no speaker has a proposed name. Click a speaker to name it, or press Find names in speech.'}">Confirm all</button>
+      <button class="ghost-btn small" id="whoNames" ${busy ? 'disabled' : ''} title="Ask the AI who is who from names heard in the speech (“Anna, what do you think?”). Suggestions only.">${busy === 'names' ? 'Listening for names…' : 'Find names in speech'}</button></span>`;
+  const roles = (v.sidecar.beautify || {}).roles || [];
+  const named = all.some(c => { const n = (v.names || {})[c] || {}; return n.name || n.guess || offeredName(cl[c]); });
+  if (roles.length && !named) {
+    bar.insertAdjacentHTML('beforeend', `<div class="who-note">Beautify described roles, not people (${esc(roles.join(', '))}): roles are not added to the voice bank. Click a speaker to give the real name.</div>`);
+  }
+  bar.classList.remove('hidden');
+}
+
+async function speakersOp(body, { quiet = false } = {}) {
+  st.voicesBusy = 'op';
+  renderWhoBar();
+  try {
+    const v = await api('POST', spkUrl(), body);
+    st.voices = v.available ? v : st.voices;
+    closeSpkPop();
+    await reloadSession();
+    if (!quiet) toast('Speakers updated · the voice bank learned from it', 'ok');
+  } catch (e) { fail(e); } finally { st.voicesBusy = ''; renderWhoBar(); }
+}
+
+async function findNamesInSpeech() {
+  st.voicesBusy = 'names';
+  renderWhoBar();
+  try {
+    const v = await api('POST', `${spkUrl()}/identify`, { names: true });
+    st.voices = v.available ? v : st.voices;
+    const found = Object.values(v.sidecar.clusters || {}).reduce((a, e) => a + (e.suggest_new || []).length, 0)
+      + (v.sidecar.name_evidence || []).length;
+    await reloadSession();
+    toast(found ? 'Names from the speech are offered on the speakers (click a speaker)' : 'No names found in the speech', found ? 'ok' : 'info');
+  } catch (e) { fail(e); } finally { st.voicesBusy = ''; renderWhoBar(); }
+}
+
+function evidenceText(x) {
+  const kind = { teams: 'external transcript', notes: 'Who said it', speech: 'heard in speech', beautify: 'Beautify' }[x.kind] || x.kind;
+  return `${kind}: ${x.name}${x.detail ? ` · ${x.detail}` : ''}`;
+}
+
+
+// A speaker's clip: one at a time, its button reads Stop while it plays
+let spkAudio = null, spkAudioBtn = null;
+function stopSpkClip() {
+  if (spkAudio) { spkAudio.onpause = spkAudio.onended = spkAudio.onerror = null; spkAudio.pause(); }
+  if (spkAudioBtn) spkAudioBtn.innerHTML = spkAudioBtn.dataset.label;
+  spkAudio = spkAudioBtn = null;
+}
+function toggleSpkClip(b) {
+  if (spkAudioBtn === b) return stopSpkClip();
+  stopSpkClip();
+  const a = new Audio(`${spkUrl()}/clip/${encodeURIComponent(b.dataset.clip)}`);
+  b.dataset.label = b.innerHTML;
+  b.innerHTML = `${ICON.stop} Stop`;
+  spkAudio = a; spkAudioBtn = b;
+  a.onended = a.onpause = () => { if (spkAudio === a) stopSpkClip(); };
+  a.onerror = () => { if (spkAudio === a) stopSpkClip(); fail(new Error('Could not play this clip')); };
+  a.play().catch(() => {});
+}
+
+function openSpkPop(c, anchor, time = '') {
+  const v = st.voices;
+  if (!v || !v.sidecar.clusters[c]) return;
+  const e = v.sidecar.clusters[c], n = (v.names || {})[c] || {};
+  const pop = $('#spkPop');
+  const people = (v.people || []).filter(p => p.kind === 'named');
+  const sugg = (e.suggest || []).filter(s => s.kind !== 'anonymous');
+  const seen = new Set(sugg.map(s => s.person));
+  const rest = people.filter(p => !seen.has(p.id)).sort((a, b) => a.name.localeCompare(b.name));
+  const others = Object.keys(v.sidecar.clusters).filter(x => x !== String(c)).sort((a, b) => a - b);
+  const clips = (v.clips || {})[c] || [];
+  const lvl = clusterLevel(c);
+  const line = time ? (st.session.entries.find(x => x.time === time) || {}) : null;
+  const personRow = (id, name, right, bank) => `<button class="mi" data-person="${esc(id)}"><span class="tick">${e.person === id ? ICON.check : ''}</span><span class="mi-main"><div class="mi-title" data-no-i18n>${esc(name)}</div></span>${bank === 'personal' ? '<span class="mi-right">personal</span>' : ''}${right ? `<span class="mi-right" data-no-i18n>${esc(right)}</span>` : ''}</button>`;
+  pop.innerHTML = `
+    <div class="pop-title"><span data-no-i18n>${esc(n.name || n.guess || `Speaker ${c}`)}</span>${n.name || n.guess ? ` <span class="spk-pop-n">Speaker ${esc(c)}</span>` : ''}</div>
+    <div class="pop-sub">${esc(LEVEL[lvl].title)} · ${esc(fmtSpeech(e.speech || 0))} of speech${e.score != null ? ` · voice match ${e.score.toFixed(2)}` : ''}${e.merged_into ? ` · same person as Speaker ${esc(e.merged_into)}` : ''}</div>
+    ${clips.length ? `<div class="spk-clips">${clips.map((f, i) => `<button class="ghost-btn small spk-play" data-clip="${esc(f)}">${ICON.play} Listen${clips.length > 1 ? ` ${i + 1}` : ''}</button>`).join('')}</div>` : ''}
+    ${(e.evidence || []).length ? `<div class="spk-ev">${e.evidence.map(x => `<div data-no-i18n>${esc(evidenceText(x))}</div>`).join('')}</div>` : ''}
+    ${line ? `<div class="spk-line-box"><label>Only this line · ${esc(time)}</label>
+      <div class="spk-line-row"><select class="field" id="spkLineSel"><option value="">Said by…</option>${people.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}</select>
+      ${line.speaker_override ? '<button class="link-btn" id="spkLineReset">Reset</button>' : ''}</div></div>` : ''}
+    <div class="menu-in">
+      ${(e.suggest_new || []).length ? `<div class="group">Names found</div>${e.suggest_new.map(s => `<button class="mi" data-newname="${esc(s.name)}"><span class="tick">+</span><span class="mi-main"><div class="mi-title" data-no-i18n>${esc(s.name)}</div></span><span class="mi-right">${esc((s.kinds || []).map(k => ({ beautify: 'Beautify', teams: 'Teams', notes: 'note', speech: 'speech' }[k] || k)).join(', ') || 'add')}</span></button>`).join('')}` : ''}
+      ${sugg.length ? `<div class="group">Sounds like</div>${sugg.map(s => personRow(s.person, s.name, s.voice != null ? s.voice.toFixed(2) : '', (people.find(p => p.id === s.person) || {}).bank)).join('')}` : ''}
+      ${rest.length ? `<div class="group">${sugg.length ? 'Other people' : 'People in the voice bank'}</div>${rest.map(p => personRow(p.id, p.name, p.me ? 'me' : '', p.bank)).join('')}` : ''}
+    </div>
+    <label for="spkNew">New person</label>
+    <div class="spk-new"><input class="field" id="spkNew" placeholder="Full name" autocomplete="off"><select class="field" id="spkBank"><option value="project">Project</option><option value="personal">Personal</option></select><button class="primary-btn" id="spkAdd">Add</button></div>
+    <div class="spk-acts">
+      ${e.person && !(e.manual || e.confirmed) ? '<button class="ghost-btn small" id="spkConfirm">Confirm</button>' : ''}
+      <button class="ghost-btn small" id="spkMe" title="This is my voice: kept in your personal voice bank, known in every project">This is me</button>
+      <button class="ghost-btn small" id="spkUnknown">Don’t know</button>
+      ${others.length ? `<select class="field small" id="spkSame"><option value="">Same as…</option>${others.map(o => `<option value="${esc(o)}">${esc(clusterLabel(o, v.sidecar.clusters[o]))}${(v.names[o] || {}).name ? '' : ''}</option>`).join('')}</select>` : ''}
+    </div>`;
+  pop.classList.remove('hidden');
+  const r = anchor.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+  let top = r.bottom + 8;
+  if (top + h > window.innerHeight - 10) top = Math.max(10, r.top - h - 8);
+  pop.style.left = `${Math.max(10, Math.min(r.left, window.innerWidth - w - 10))}px`;
+  pop.style.top = `${top}px`;
+  const cl = String(c);
+  pop.onclick = ev => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    if (b.dataset.clip) return toggleSpkClip(b);
+    if (b.dataset.person) return speakersOp({ op: 'assign', cluster: cl, person: b.dataset.person });
+    if (b.dataset.newname) return speakersOp({ op: 'new_person', cluster: cl, name: b.dataset.newname, bank: 'project' });
+    if (b.id === 'spkAdd') {
+      const name = $('#spkNew').value.replace(/\s+/g, ' ').trim();
+      if (!name) { $('#spkNew').focus(); return; }
+      return speakersOp({ op: 'new_person', cluster: cl, name, bank: $('#spkBank').value });
+    }
+    if (b.id === 'spkConfirm') return speakersOp({ op: 'confirm', cluster: cl });
+    if (b.id === 'spkMe') return speakersOp({ op: 'me', cluster: cl, name: $('#spkNew').value.trim() || (st.voices.people.find(p => p.me) || {}).name || 'Me' });
+    if (b.id === 'spkUnknown') return speakersOp({ op: 'unknown', cluster: cl });
+    if (b.id === 'spkLineReset') return speakersOp({ op: 'line_override', time, person: null });
+  };
+  const same = $('#spkSame');
+  if (same) same.onchange = () => same.value && speakersOp({ op: 'merge_clusters', cluster: cl, into: same.value });
+  const ls = $('#spkLineSel');
+  if (ls) ls.onchange = () => ls.value && speakersOp({ op: 'line_override', time, person: ls.value });
+  $('#spkNew').onkeydown = ev => { if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); $('#spkAdd').click(); } };
+  pop.onkeydown = ev => { if (ev.key === 'Escape') { ev.stopPropagation(); closeSpkPop(); } };
+}
+function closeSpkPop() { const p = $('#spkPop'); if (p) p.classList.add('hidden'); }
+document.addEventListener('mousedown', e => {
+  const p = $('#spkPop');
+  if (p && !p.classList.contains('hidden') && !p.contains(e.target) && !e.target.closest('.who-chip, .spk-click')) closeSpkPop();
+});
+$('#whoBar').addEventListener('click', e => {
+  const chip = e.target.closest('.who-chip');
+  if (chip) { openSpkPop(chip.dataset.cluster, chip); return; }
+  if (e.target.closest('#whoMore')) { st.whoAll = !st.whoAll; renderWhoBar(); return; }
+  if (e.target.closest('#whoConfirmAll')) speakersOp({ op: 'confirm_all' });
+  if (e.target.closest('#whoNames')) findNamesInSpeech();
+});
+$('#transcript').addEventListener('click', e => {
+  const s = e.target.closest('.spk-click');
+  if (!s || !st.voices) return;
+  const row = s.closest('[data-time]');
+  openSpkPop(s.dataset.cluster, s, row ? row.dataset.time : '');
+});
+
 // ── Correction popover: select transcript text → fix it → goes to Notes ───
 function selectionInfo(win, root) {
   const sel = win.getSelection();
@@ -2967,7 +3219,9 @@ function openFixPop(info, offset = { x: 0, y: 0 }) {
   if (!st.project) return;
   const pop = $('#fixPop');
   const who = fixMode === 'who';
-  const names = st.external.speakers || [];
+  const names = [...new Set([...(st.external.speakers || []),
+    ...((st.voices && st.voices.people) || []).filter(p => p.kind === 'named').map(p => p.name)])];
+  const lineVoice = st.voices && info.time && st.session && st.session.entries.some(x => x.time === info.time && x.speaker_n != null);
   pop.innerHTML = `
     <div class="pop-title">${who ? 'Who said it' : 'Correct the transcript'}</div>
     <div class="seg" id="fixMode"><button data-m="fix" class="${who ? '' : 'on'}">Fix text</button><button data-m="who" class="${who ? 'on' : ''}">Who said it</button></div>
@@ -2978,6 +3232,7 @@ function openFixPop(info, offset = { x: 0, y: 0 }) {
     <label>Quote${info.time ? ` · ${esc(info.time)}` : ''}</label><div class="orig quote">${esc(info.text)}</div>
     <label for="fixWho">Said by</label><input class="field" id="fixWho" list="fixWhoList" placeholder="e.g. Jane Doe" autocomplete="off">
     <datalist id="fixWhoList">${names.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
+    ${lineVoice && offset.x === 0 ? '<label class="chk-line"><input type="checkbox" id="fixSaidBy" checked> Also mark this line as said by them (when they are in the voice bank)</label>' : ''}
     <div class="row-btns"><span class="kb"><kbd>↵</kbd> save · <kbd>esc</kbd> close</span><button class="ghost-btn small" id="fixCancel">Cancel</button><button class="primary-btn" id="fixSave" style="height:28px;font-size:12.5px">Add to notes</button></div>` : `
     <label>Heard</label><div class="orig">${esc(info.text)}</div>
     <label for="fixTo">Should be</label><textarea class="field" id="fixTo" rows="2">${esc(info.text)}</textarea>
@@ -3005,6 +3260,11 @@ function openFixPop(info, offset = { x: 0, y: 0 }) {
         await saveNotesNow();
         const d = await api('POST', notesUrl() + '/speaker', { quote: info.text, speaker, time: info.time || '' });
         applyNotes(d.text, true);
+        // A transcript line of a session with voices: that line is said by this person (voice bank)
+        const person = st.voices && info.time
+          && (st.voices.people || []).find(p => p.kind === 'named' && p.name.toLowerCase() === speaker.toLowerCase());
+        const row = info.time && st.session && st.session.entries.find(x => x.time === info.time && x.speaker_n != null);
+        if (person && row && $('#fixSaidBy') && $('#fixSaidBy').checked) speakersOp({ op: 'line_override', time: info.time, person: person.id }, { quiet: true });
         if (!st.external.speakers.includes(speaker)) st.external.speakers.push(speaker);
         closeFixPop();
         toast(`Added to Notes: “${info.text}” ← ${speaker}`, 'ok');

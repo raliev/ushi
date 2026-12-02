@@ -75,6 +75,9 @@ pending_injections: queue.Queue = queue.Queue()     # marker, or (t_relative, ma
 audio_chunks: list[np.ndarray] = []
 app_chunks: list[np.ndarray] = []     # app channel in app+mic mode (mixed in when saving audio)
 save_audio_flag = False
+voice_banks: list = []          # voicebank.VoiceBank: the project's, then the personal one (--voice-bank)
+voice_spool: dict | None = None # phrase audio (int16) for the voice clips of named speakers
+VOICE_SPOOL_MAX = 400 * 1024 * 1024
 mic_muted = threading.Event()   # set via --control-stdin MUTE/UNMUTE
 cut_requests = 0                # bumped by --control-stdin CUT: end the current phrase now
 hotkey_snap = None   # video file: Ctrl+Shift+S grabs a frame of the video instead of the screen
@@ -741,6 +744,11 @@ def embed_worker(embedder, session_data):
             session_data["windows"].append(EmbeddingWindow(
                 vector=vector, t_start=t_start, t_end=t_end,
             ))
+            if voice_spool and t_end - t_start >= 1.5 and voice_spool["bytes"] < VOICE_SPOOL_MAX:
+                pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2")
+                voice_spool["items"].append((t_start, t_end, voice_spool["bytes"] // 2, len(pcm)))
+                voice_spool["file"].write(pcm.tobytes())
+                voice_spool["bytes"] += pcm.nbytes
             sys.stdout.write(f"\r\033[K[embedding] {count} phrases")
             sys.stdout.flush()
             events.emit_throttled("embedding", 1.0, "embedding", count=count)
@@ -853,8 +861,46 @@ def vad_loop(vad_model, source=audio_queue, label=None, channel=None):
                     duration=round(len(speech_buffer) / SAMPLE_RATE, 1))
 
 
+def live_gallery():
+    """The voice banks' people for naming speakers while recording (None without banks)."""
+    if not voice_banks:
+        return None
+    try:
+        import voicebank
+        return voicebank.Gallery(voice_banks, include_anonymous=False)
+    except Exception as e:
+        print(f"[voices] {e}", file=sys.stderr)
+        return None
+
+
+def identify_voices(project_dir: Path, timestamp: str, data: dict, labels: list, params: dict, learn: bool = True):
+    """Name the session's speakers from the voice banks (sessions/<ts>/speakers.json), cut voice
+    clips from the phrase spool, and add the sure voices to the banks. Never fails the session."""
+    try:
+        import voiceid
+        events.emit("status", state="finalizing", detail="Recognizing speakers by voice")
+        if voice_spool:
+            voice_spool["file"].close()
+            voiceid.make_clips(project_dir, timestamp, voice_spool["path"], voice_spool["items"], data, labels)
+        side = voiceid.identify(project_dir, timestamp, voice_banks, data=data, labels=labels, params=params)
+        if not side:
+            return
+        if learn:
+            res = voiceid.learn(project_dir, timestamp, voice_banks, data=data, side=side)
+            side = voiceid.load_sidecar(project_dir, timestamp) or side
+            if res["added"]:
+                print(f"[voices] Voice bank: +{res['added']} samples"
+                      + (f", {res['people']} new voice(s)" if res["people"] else ""))
+        print("[voices] Speakers by voice:\n" + voiceid.console_table(side, voice_banks))
+        events.emit("speakers", names={str(k): v for k, v in voiceid.names_for(side, voice_banks).items()})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"[voices] Speaker recognition by voice failed: {e}", file=sys.stderr)
+
+
 def finalize_diarization(session_data, output_path, num_speakers, cluster_threshold,
-                         raw_text=None, prefix_text=""):
+                         raw_text=None, prefix_text="", refine=None):
     """Post-process: cluster embeddings, label words by speaker, rewrite transcript.
 
     raw_text: if given, written to .raw.txt (instead of renaming the provisional file).
@@ -875,6 +921,15 @@ def finalize_diarization(session_data, output_path, num_speakers, cluster_thresh
     print(f"[diarization] Clustering {len(windows)} embedding windows...")
     events.emit("diarization", state="clustering", windows=len(windows))
     labels = cluster_and_label(windows, num_speakers, cluster_threshold)
+    if refine:
+        try:
+            refined = refine(labels)
+            if len(set(refined)) > len(set(labels)):
+                print(f"[voices] Split {len(set(refined)) - len(set(labels))} speaker(s) the voice bank / "
+                      "external transcript tell apart")
+            labels = refined
+        except Exception as e:
+            print(f"[voices] Splitting speakers by the voice bank failed: {e}", file=sys.stderr)
 
     n_speakers = len(set(labels))
     print(f"[diarization] Found {n_speakers} speaker(s).")
@@ -943,6 +998,7 @@ def finalize_diarization(session_data, output_path, num_speakers, cluster_thresh
     print(f"[diarization] Raw transcript kept: {raw_path}")
     print(f"[diarization] Diarized transcript: {output_path}")
     events.emit("diarization", state="done", speakers=n_speakers, path=str(output_path))
+    return labels
 
 
 def _cpu_lacks_avx2() -> bool:
@@ -1156,6 +1212,7 @@ def pick_device(choice: str) -> tuple[str, str]:
 
 
 def main():
+    global voice_banks, voice_spool
     global SILENCE_DURATION_MS, DEVICE, COMPUTE_TYPE
     native_helpers.utf8_stdio()
 
@@ -1240,6 +1297,11 @@ def main():
     parser.add_argument("--no-echo-filter", action="store_true",
                         help="app+mic: keep mic phrases that only repeat the app's audio heard through the "
                              "speakers (by default they are dropped, so the other side isn't marked [Me])")
+    parser.add_argument("--voice-bank", action="append", default=[], metavar="DIR",
+                        help="Voice bank folder to name the speakers by voice (with --speakers). Give it "
+                             "twice for the project's bank and the personal one; the first one gets new people")
+    parser.add_argument("--no-voice-learn", action="store_true",
+                        help="Name speakers from the voice bank but don't add this session's voices to it")
     args = parser.parse_args()
     source_kind, _, source_arg = args.source.partition(":")
     if source_kind not in ("mic", "app", "app+mic", "file") or (source_kind != "mic" and not source_arg):
@@ -1347,6 +1409,15 @@ def main():
         events.emit("status", state="loading", detail="Loading speaker model")
         embedder = SpeakerEmbedder(device="cuda" if DEVICE == "cuda" and torch.cuda.is_available() else "cpu")
         print("Speaker model loaded.")
+        if args.voice_bank:
+            try:
+                import voiceid
+                voice_banks = voiceid.open_banks(*args.voice_bank[:2])
+                known = sum(1 for b in voice_banks for p in b.people.values() if p["kind"] == "named")
+                print(f"Voice bank: {known} known people ({', '.join(str(b.root) for b in voice_banks)})")
+            except Exception as e:
+                print(f"[voices] Voice bank not used: {e}", file=sys.stderr)
+                voice_banks = []
         if num_speakers:
             print(f"Diarization: {num_speakers} speaker(s)")
         else:
@@ -1446,7 +1517,8 @@ def main():
     worker = threading.Thread(
         target=transcription_worker,
         args=(asr_engine, output_file, session_data, enable_diarization, lang_mode,
-              LiveSpeakers(embedder, args.cluster_threshold, num_speakers) if enable_diarization else None),
+              LiveSpeakers(embedder, args.cluster_threshold, num_speakers, gallery=live_gallery())
+              if enable_diarization else None),
         daemon=True,
     )
     worker.start()
@@ -1462,6 +1534,13 @@ def main():
                          daemon=True).start()
     if extra_engines:
         print(f"Also recognizing with: {', '.join(e.label for e, _ in extra_engines)}")
+
+    # Phrase audio for voice clips (named speakers get a short recording in the voice bank)
+    if enable_diarization and voice_banks:
+        sdir = project_dir / "sessions" / timestamp
+        sdir.mkdir(parents=True, exist_ok=True)
+        voice_spool = {"path": sdir / f"phrases-{datetime.now():%H%M%S}.raw", "items": [], "bytes": 0}
+        voice_spool["file"] = open(voice_spool["path"], "wb")
 
     # Start embed worker if diarization enabled
     if enable_diarization:
@@ -1803,10 +1882,18 @@ def main():
                 }, f)
             print(f"Session data saved: {session_path}")
 
-            finalize_diarization(
+            refine = None
+            if voice_banks:
+                import voiceid
+                refine = lambda labels: voiceid.refine_labels(project_dir, timestamp, diar_data, labels, voice_banks)
+            labels = finalize_diarization(
                 diar_data, output_path, num_speakers, args.cluster_threshold,
-                raw_text=raw_text, prefix_text=prefix_for_output,
+                raw_text=raw_text, prefix_text=prefix_for_output, refine=refine,
             )
+            if labels and voice_banks:
+                identify_voices(project_dir, timestamp, diar_data, labels,
+                                {"num_speakers": num_speakers, "threshold": args.cluster_threshold},
+                                learn=not args.no_voice_learn)
 
         print(f"Transcript saved to: {output_path}")
         if source_kind == "file":
