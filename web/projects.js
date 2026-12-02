@@ -53,7 +53,7 @@ const STATUS = {
   empty: ['Empty', 'no speech yet'],
 };
 
-const st = { folders: [], fid: null, data: null, renaming: false };
+const st = { folders: [], fid: null, data: null, renaming: false, voices: null, voiceEval: null, clips: { project: false, personal: false } };
 const qs = new URLSearchParams(location.search);
 
 const fmtTime = t => (t ? new Date(t * 1000).toLocaleString('en', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
@@ -90,7 +90,13 @@ async function select(fid) {
 async function loadDetail() {
   if (!st.fid) { $('#detail').innerHTML = ''; return; }
   try {
-    st.data = await api('GET', `/api/folders/${encodeURIComponent(st.fid)}/knowledge`);
+    const fid = st.fid;
+    const [data, voices] = await Promise.all([
+      api('GET', `/api/folders/${encodeURIComponent(fid)}/knowledge`),
+      api('GET', `/api/voices?folder=${encodeURIComponent(fid)}`).catch(() => null)]);
+    if (fid !== st.fid) return;
+    if (st.data && st.data.folder && st.data.folder.id !== fid) st.voiceEval = null;
+    st.data = data; st.voices = voices;
     renderDetail();
   } catch (e) { fail(e); }
 }
@@ -184,7 +190,10 @@ function renderDetail() {
         <input type="file" id="importFile" accept=".vtt,.srt,.docx,.txt" multiple hidden></div>
       <div class="pf-trs">${d.transcripts.length ? d.transcripts.map(transcriptRow).join('')
         : '<div class="pf-empty">No transcripts yet. Create one in the main window (Transcript → New transcript…) or with Batch.</div>'}</div>
-    </div>`;
+    </div>
+
+    <div class="panel pf-card" id="voicesCard"></div>`;
+  renderVoices();
   const inp = $('#renameForm input'); if (inp) { inp.focus(); inp.select(); }
 }
 
@@ -381,6 +390,265 @@ function confirmRemove(f) {
   });
 }
 
+// ── Voices: the project's voice bank and the personal one ───────────────────
+const vq = (extra = {}) => new URLSearchParams({ folder: st.fid, ...extra }).toString();
+const fmtMin = sec => (sec >= 60 ? `${(sec / 60).toFixed(sec >= 600 ? 0 : 1)} min` : `${Math.round(sec || 0)} s`);
+
+function voicesJobLine(job) {
+  if (!job) return '';
+  const what = job.mode === 'identify' ? 'Re-identifying speakers' : 'Learning voices from old meetings';
+  if (job.status === 'running') {
+    return `<div class="pf-job running"><span class="spinner"></span><div class="pf-job-main"><b>${what}</b> · ${job.done} of ${job.total}
+      <div class="pf-bar"><i style="width:${job.total ? Math.round(100 * job.done / job.total) : 0}%"></i></div></div></div>`;
+  }
+  const errs = job.errors || [];
+  return `<div class="pf-job ${errs.length ? 'bad' : 'ok'}"><div class="pf-job-main"><b>${job.mode === 'identify' ? 'Speakers re-identified' : 'Voices learned'}</b> · ${job.total} meeting${job.total === 1 ? '' : 's'}
+    ${errs.slice(0, 5).map(m => `<div class="pf-err mono">${esc(m)}</div>`).join('')}</div></div>`;
+}
+
+function personRow(p, bank) {
+  const manual = p.samples ? Math.round(100 * p.manual / p.samples) : 0;
+  const other = bank === 'project' ? 'personal' : 'project';
+  return `<div class="pv-row" data-person="${esc(p.id)}" data-bank="${bank}">
+    <span class="pv-name"><b data-no-i18n>${esc(p.name)}</b>${p.me ? '<span class="pf-badge notes">me</span>' : ''}
+      ${p.aliases && p.aliases.length ? `<span class="pv-alias" data-no-i18n>${esc(p.aliases.join(', '))}</span>` : ''}</span>
+    <span class="pf-muted" title="Speech in the voice bank">${fmtMin(p.seconds)}</span>
+    <span class="pf-muted">${p.sessions || 0} meeting${p.sessions === 1 ? '' : 's'}</span>
+    <span class="pf-muted" title="Samples you confirmed (the rest were learned automatically)">${manual}% confirmed</span>
+    <span class="pv-act">
+      ${playBtn(p)}<button class="ghost-btn small" data-said title="What this voice said in the meetings">Said…</button>
+      <select class="field pv-sel" data-action><option value="">Actions…</option>
+        <option value="rename">Rename…</option><option value="merge">Merge into…</option>
+        ${p.prototypes > 1 && p.samples >= 6 ? '<option value="split">Split in two</option>' : ''}
+        ${p.me ? '' : '<option value="me">This is me</option>'}
+        <option value="move">Move to the ${other} bank</option>
+        <option value="delete">Delete…</option></select></span>
+  </div>`;
+}
+
+// ▶ only where the voice can be heard: a clip in the bank, or a meeting whose recording still exists
+function playBtn(p) {
+  return p.listen || p.clips ? `<button class="ghost-btn small" data-play title="Listen">${ICON_PLAY}</button>`
+    : `<button class="ghost-btn small" disabled title="No recording: its meetings were recorded without saving the audio. See what it said instead.">${ICON_PLAY}</button>`;
+}
+
+// One clip at a time; its button turns into Stop while it plays
+let voiceAudio = null, voiceBtn = null;
+function stopVoice() {
+  if (voiceAudio) { voiceAudio.onpause = voiceAudio.onended = voiceAudio.onerror = null; voiceAudio.pause(); }
+  if (voiceBtn) { voiceBtn.innerHTML = ICON_PLAY; voiceBtn.title = 'Listen'; voiceBtn.classList.remove('on'); }
+  voiceAudio = voiceBtn = null;
+}
+function playVoice(row, btn) {
+  if (voiceBtn === btn) return stopVoice();
+  stopVoice();
+  const url = `/api/voices/clip?${vq({ bank: row.dataset.bank, person: row.dataset.person })}`;
+  const a = new Audio(url);
+  voiceAudio = a; voiceBtn = btn;
+  btn.innerHTML = ICON_STOP; btn.title = 'Stop'; btn.classList.add('on');
+  a.onended = a.onpause = () => { if (voiceAudio === a) stopVoice(); };
+  a.onerror = async () => {
+    if (voiceAudio === a) stopVoice();
+    let msg = 'Could not play this voice';
+    try { msg = (await (await fetch(url)).json()).detail || msg; } catch { /* keep the generic message */ }
+    fail(new Error(msg));
+  };
+  a.play().catch(() => {});
+}
+
+async function toggleSaid(row) {
+  const next = row.nextElementSibling;
+  if (next && next.classList.contains('pv-said')) { next.remove(); return; }
+  const box = document.createElement('div');
+  box.className = 'pv-said';
+  box.innerHTML = '<div class="pf-muted">Loading…</div>';
+  row.after(box);
+  try {
+    const d = await api('GET', `/api/voices/person?${vq({ bank: row.dataset.bank, person: row.dataset.person })}`);
+    const meet = d.meetings.map(m => `<span data-no-i18n>${esc(m.meeting)}</span> (${fmtMin(m.seconds)})`).join(', ');
+    box.innerHTML = (d.examples.length
+      ? d.examples.map(e => `<div class="pv-quote"><span class="pf-muted mono" data-no-i18n>${esc(e.meeting)} · ${esc(e.time)}</span><span data-no-i18n>“${esc(e.text)}”</span></div>`).join('')
+      : '<div class="pf-muted">No transcript lines found for this voice.</div>')
+      + (meet ? `<div class="pf-muted pv-said-foot">Heard in: ${meet}${d.listen ? '' : ' · no recording to listen to'}</div>` : '');
+  } catch (err) { box.remove(); fail(err); }
+}
+
+function anonRow(p, bank) {
+  return `<div class="pv-row pv-anon" data-person="${esc(p.id)}" data-bank="${bank}">
+    <span class="pv-name"><b class="pf-muted" data-no-i18n>${esc(p.name)}</b></span>
+    <span class="pf-muted">${fmtMin(p.seconds)}</span>
+    <span class="pf-muted">${p.sessions || 0} meeting${p.sessions === 1 ? '' : 's'}</span><span></span>
+    <span class="pv-act">${playBtn(p)}<button class="ghost-btn small" data-said title="What this voice said in the meetings">Said…</button>
+      <button class="ghost-btn small" data-name>Name…</button>
+      <select class="field pv-sel" data-action><option value="">Actions…</option><option value="merge">Merge into…</option><option value="delete">Delete…</option></select></span>
+  </div>`;
+}
+
+function bankBlock(b, kind) {
+  const title = kind === 'project' ? 'Project voices' : 'Personal voices';
+  const sub = kind === 'project' ? 'the people of this project' : 'you and the people you meet everywhere: shared by all your projects';
+  const sim = (b.similar || []).filter(x => x.similarity >= 0.6);
+  return `<div class="pv-bank">
+    <div class="pv-bank-head"><h3>${title}</h3><span class="pf-muted">${sub} · ${b.people.length} ${b.people.length === 1 ? 'person' : 'people'}</span><div class="spacer"></div>
+      <label class="pv-chk" title="Also put the short voice recordings into the file"><input type="checkbox" data-clips="${kind}" ${st.clips[kind] ? 'checked' : ''}> with audio clips</label>
+      <button class="ghost-btn small" data-export="${kind}" ${b.people.length ? '' : 'disabled'} title="A .ushivoices file to give a colleague or load in another project">Export</button>
+      <button class="ghost-btn small" data-import="${kind}" title="Load a .ushivoices file: merged with these voices, nothing is replaced">Import…</button></div>
+    ${sim.length ? `<div class="pv-warn">Similar voices: ${sim.map(x => `<span data-no-i18n>${esc(x.a_name)} ↔ ${esc(x.b_name)}</span> (${x.similarity.toFixed(2)})`).join(', ')}. Mix-ups are possible; merge them if they are the same person.</div>` : ''}
+    <div class="pv-list">${b.people.length ? b.people.map(p => personRow(p, kind)).join('')
+      : `<div class="pf-empty">${kind === 'project' ? 'Nobody yet. Name the speakers of a recorded meeting (click a speaker in the transcript), upload its Teams transcript, or press <b>Learn from old meetings</b>.' : 'Nobody yet. Click your own voice in a transcript and choose <b>This is me</b>.'}</div>`}</div>
+    ${b.anonymous && b.anonymous.length ? `<div class="pv-sub-head">Unnamed voices <span class="pf-muted">heard in several meetings; name one and every meeting gets the name</span></div>
+      <div class="pv-list">${b.anonymous.map(p => anonRow(p, kind)).join('')}</div>` : ''}
+  </div>`;
+}
+
+function renderVoices() {
+  const box = $('#voicesCard');
+  if (!box) return;
+  const v = st.voices;
+  if (!v) { box.innerHTML = '<div class="pf-sec-head"><h2>Voices</h2><span class="pf-muted">Not available</span></div>'; return; }
+  const running = v.job && v.job.status === 'running';
+  const ev = st.voiceEval;
+  const cal = v.project.calibration || {};
+  box.innerHTML = `
+    <div class="pf-sec-head"><h2>Voices</h2>
+      <span class="pf-muted">Recordings with Speakers on are named by voice; every confirmed meeting teaches the bank.</span>
+      <div class="spacer"></div>
+      <button class="ghost-btn small" id="vEval" title="Test the bank on its own meetings and tune how sure it must be">Check quality</button>
+      <button class="ghost-btn small" id="vIdentify" ${running ? 'disabled' : ''} title="Name the speakers of every recorded meeting of this project again, with the current voices (learns nothing)">Re-identify all meetings</button>
+      <button class="primary-btn small" id="vLearn" ${running ? 'disabled' : ''} title="Go through the recorded meetings: names from Teams transcripts and Who said it notes, known voices, unnamed voices that repeat">${ICON.spark}Learn from old meetings</button>
+    </div>
+    <label class="pv-chk pv-trust" title="Off: names that Beautify works out from the content are offered on the speakers and teach the bank when you press Confirm all (or when the speech or a Who said it note says the same). On: they teach the bank right away."><input type="checkbox" id="vTrustBeautify" ${v.learn_beautify ? 'checked' : ''}> Learn from Beautify's speaker names without asking</label>
+    ${voicesJobLine(v.job)}
+    ${ev ? `<div class="pf-job ok"><div class="pf-job-main"><b>Quality</b> · ${ev.trials ? `${Math.round(100 * (ev.top1 || 0))}% of ${ev.trials} known voices recognized in meetings left out` : 'no confirmed meetings to test on yet'}${ev.sure_recall != null ? ` · ${Math.round(100 * ev.sure_recall)}% named with confidence` : ''}
+      ${ev.calibration ? `<div class="pf-err">Thresholds tuned: sure ≥ ${ev.calibration.sure.toFixed(2)}, maybe ≥ ${ev.calibration.maybe.toFixed(2)}</div>` : `<div class="pf-err">${esc(ev.note || '')}</div>`}</div></div>` : ''}
+    ${bankBlock(v.project, 'project')}
+    ${bankBlock(v.personal, 'personal')}
+    <div class="pv-foot pf-muted">Thresholds: sure ≥ ${(cal.sure ?? 0.55).toFixed(2)}${cal.trials ? ` (tuned on ${cal.trials} tests)` : ' (defaults)'} · <span class="mono" data-no-i18n>${esc(v.project.path)}</span></div>
+    <input type="file" id="voicesFile" accept=".ushivoices,.zip" hidden>`;
+}
+
+const ICON_PLAY = '<svg viewBox="0 0 20 20" class="ico"><path d="M7 5l8 5-8 5z"/></svg>';
+const ICON_STOP = '<svg viewBox="0 0 20 20" class="ico"><rect x="6" y="6" width="8" height="8" rx="1"/></svg>';
+let importBank = 'project';
+
+async function voicesPeople(bank, body) {
+  try {
+    const r = await api('POST', `/api/voices/people?${vq()}`, { bank, ...body });
+    st.voices = { ...st.voices, project: r.project, personal: r.personal };
+    renderVoices();
+  } catch (e) { fail(e); }
+}
+
+function promptName(title, value, onOk) {
+  openModal(`<div class="modal-head"><h2>${title}</h2><input class="field" id="pvName" value="${esc(value)}" autocomplete="off" style="width:100%"></div>
+    <div class="modal-foot"><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="pvOk">Save</button></div>`, root => {
+    const inp = $('#pvName', root); inp.focus(); inp.select();
+    const ok = () => { const v = inp.value.replace(/\s+/g, ' ').trim(); if (v) { closeModal(); onOk(v); } };
+    $('#pvOk', root).onclick = ok;
+    inp.onkeydown = e => { if (e.key === 'Enter') ok(); };
+  });
+}
+
+function personAction(row, action) {
+  const bank = row.dataset.bank, pid = row.dataset.person;
+  const b = st.voices[bank];
+  const p = [...b.people, ...b.anonymous].find(x => x.id === pid);
+  if (!p) return;
+  if (action === 'rename' || action === 'name') return promptName(action === 'name' ? 'Who is this voice?' : 'Rename', action === 'name' ? '' : p.name, name => voicesPeople(bank, { op: 'rename', person: pid, name }));
+  if (action === 'me') return voicesPeople(bank, { op: 'me', person: pid });
+  if (action === 'split') return voicesPeople(bank, { op: 'split', person: pid });
+  if (action === 'move') return voicesPeople(bank, { op: 'move', person: pid });
+  if (action === 'merge') {
+    const others = b.people.filter(x => x.id !== pid);
+    if (!others.length) return toast('Nobody else in this bank to merge with');
+    return openModal(`<div class="modal-head"><h2>Merge <span data-no-i18n>${esc(p.name)}</span> into…</h2><p>Its samples move to the chosen person; the name becomes an alias.</p>
+      <select class="field" id="pvInto" style="width:100%">${others.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select></div>
+      <div class="modal-foot"><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="pvOk">Merge</button></div>`, root => {
+      $('#pvOk', root).onclick = () => { closeModal(); voicesPeople(bank, { op: 'merge', person: pid, into: $('#pvInto', root).value }); };
+    });
+  }
+  if (action === 'delete') {
+    return openModal(`<div class="modal-head"><h2>Delete <span data-no-i18n>${esc(p.name)}</span>?</h2><p>The voice samples and clips are removed from the bank. Transcripts keep their text; their speaker names come back as “Speaker N” after re-identifying.</p></div>
+      <div class="modal-foot"><button class="ghost-btn" data-close>Cancel</button><button class="danger-btn" id="pvOk">Delete</button></div>`, root => {
+      $('#pvOk', root).onclick = () => { closeModal(); voicesPeople(bank, { op: 'delete', person: pid }); };
+    });
+  }
+}
+
+async function voicesImport(file) {
+  const bank = importBank;
+  let plan;
+  try {
+    const res = await fetch(`/api/voices/import?${vq({ bank })}`, { method: 'PUT', body: file });
+    plan = await res.json();
+    if (!res.ok) throw new Error(plan.detail || res.statusText);
+  } catch (e) { return fail(e); }
+  const people = st.voices[bank].people;
+  const m = plan.manifest || {};
+  openModal(`<div class="modal-head"><h2>Import voices</h2>
+    <p>${plan.people.length} ${plan.people.length === 1 ? 'person' : 'people'} from <span data-no-i18n>${esc(m.exported_by || 'another bank')}</span>${m.exported_at ? `, exported ${esc(m.exported_at.slice(0, 10))}` : ''}. Nothing here is replaced: voices are added or merged.</p>
+    <div class="pv-plan">${plan.people.map(e => `<div class="pv-plan-row" data-id="${esc(e.id)}">
+      <span><b data-no-i18n>${esc(e.name)}</b> <span class="pf-muted">${e.samples} samples</span>${e.reason ? `<div class="pf-muted pv-reason">${esc(e.reason)}</div>` : ''}</span>
+      <select class="field"><option value="add" ${e.action === 'add' ? 'selected' : ''}>Add as a new person</option>
+        ${people.map(p => `<option value="merge:${esc(p.id)}" ${e.action === 'merge' && e.target === p.id ? 'selected' : ''}>Same as ${esc(p.name)}</option>`).join('')}
+        <option value="skip">Skip</option></select></div>`).join('')}</div></div>
+    <div class="modal-foot"><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="pvOk">Import</button></div>`, root => {
+    $('#pvOk', root).onclick = async () => {
+      const decisions = {};
+      $$('.pv-plan-row', root).forEach(r => { decisions[r.dataset.id] = $('select', r).value; });
+      try {
+        const r = await api('POST', '/api/voices/import/apply', { token: plan.token, decisions });
+        closeModal();
+        toast(`Imported: ${r.added} added, ${r.merged} merged, ${r.samples} samples`, 'ok');
+        await loadDetail();
+      } catch (e) { fail(e); }
+    };
+  }, true);
+}
+
+async function voicesRebuild(mode) {
+  try {
+    const job = await api('POST', `/api/voices/rebuild?${vq()}`, { mode });
+    st.voices.job = job;
+    renderVoices();
+    if (!job.total) toast('No recorded meetings with speaker data in this project');
+  } catch (e) { fail(e); }
+}
+
+$('#detail').addEventListener('click', async e => {
+  const t = e.target;
+  if (!t.closest('#voicesCard')) return;
+  if (t.closest('#vLearn')) return voicesRebuild('learn');
+  if (t.closest('#vIdentify')) return voicesRebuild('identify');
+  if (t.closest('#vEval')) {
+    try { st.voiceEval = await api('GET', `/api/voices/eval?${vq()}`); await loadDetail(); } catch (err) { fail(err); }
+    return;
+  }
+  const ex = t.closest('[data-export]');
+  if (ex) { location.href = `/api/voices/export?${vq({ bank: ex.dataset.export, clips: st.clips[ex.dataset.export] ? 1 : 0 })}`; return; }
+  const im = t.closest('[data-import]');
+  if (im) { importBank = im.dataset.import; $('#voicesFile').value = ''; return $('#voicesFile').click(); }
+  const row = t.closest('.pv-row');
+  if (row && t.closest('[data-play]')) return playVoice(row, t.closest('[data-play]'));
+  if (row && t.closest('[data-said]')) return toggleSaid(row);
+  if (row && t.closest('[data-name]')) return personAction(row, 'name');
+});
+$('#detail').addEventListener('change', e => {
+  const t = e.target;
+  if (t.id === 'voicesFile' && t.files[0]) return voicesImport(t.files[0]);
+  if (t.id === 'vTrustBeautify') {
+    api('POST', '/api/settings', { voice_learn_beautify: t.checked })
+      .then(() => toast(t.checked ? 'Beautify’s speaker names will teach the voice bank' : 'Beautify’s speaker names will wait for your confirmation', 'ok'))
+      .catch(err => { t.checked = !t.checked; fail(err); });
+    return;
+  }
+  if (t.dataset.clips) { st.clips[t.dataset.clips] = t.checked; return; }
+  if (t.matches('[data-action]') && t.value) {
+    const action = t.value; t.value = '';
+    personAction(t.closest('.pv-row'), action);
+  }
+});
+
 // ── Live updates ────────────────────────────────────────────────────────────
 let reloadTimer = 0;
 const reloadSoon = () => { clearTimeout(reloadTimer); reloadTimer = setTimeout(loadDetail, 300); };
@@ -393,6 +661,11 @@ function connect() {
       st.data.job = m.job;
       if (was === 'running' && m.job && m.job.status !== 'running') reloadSoon(); else renderDetail();
     } else if (m.type === 'knowledge' && m.folder === st.fid) reloadSoon();
+    else if (m.type === 'voices_job' && m.folder === st.fid && st.voices) {
+      const was = st.voices.job && st.voices.job.status;
+      st.voices.job = m.job;
+      if (was === 'running' && m.job.status !== 'running') reloadSoon(); else renderVoices();
+    } else if (m.type === 'speakers' && st.voices) reloadSoon();
     else if (m.type === 'folders_changed' || m.type === 'projects_changed') loadFolders().then(reloadSoon).catch(() => {});
   };
   ws.onclose = () => setTimeout(connect, 2000);

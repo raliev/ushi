@@ -38,6 +38,9 @@ SEL_RE = re.compile(r"^\[selection: (.*)\]$", re.S)
 SHOT_NAME_RE = re.compile(r"(?:screenshot|frame)_(\d{8})_(\d{6})")
 
 DEFAULT_SETTINGS = {
+    "voice_bank": True,               # name the speakers by voice (project + personal voice banks)
+    "voice_learn": True,              # add each session's recognized voices to the banks
+    "voice_learn_beautify": False,    # learn from Beautify's speaker names without a confirmation
     "beautify_engine": "claude",      # claude (Claude Code CLI) | api (Gemini/OpenAI)
     "beautify_model": "opus",
     "chat_model": "sonnet",
@@ -45,6 +48,9 @@ DEFAULT_SETTINGS = {
     "api_model": "",                  # for the api engine; empty = provider default
     "api_chat_model": "",             # api engine, chat only; empty = api_model
     "api_base_url": "",               # empty = the provider's; required for custom
+    "api_thinking": True,             # local servers (Ollama, LM Studio): let the model think
+    "api_endpoints": {},              # OpenAI-compatible endpoints ("custom", "custom-2", ...): {id: {name,
+                                      # base_url, model, chat_model, thinking}}; their keys: secrets.json
     "api_layout": "model",            # api engine: model (writes the whole document) | app (writes the
                                       # conversation; the app builds head, header and footer - for small models)
     "ai_setup_done": False,           # the first-run AI setup dialog was answered
@@ -120,6 +126,10 @@ def _check_setting(key: str, value):
     """Values come from the browser: keep each one the type of its default, and only
     accept a Python interpreter as the recorder's (server.py runs it)."""
     default = DEFAULT_SETTINGS[key]
+    if isinstance(default, dict):
+        if not isinstance(value, dict):
+            raise ValueError(f"{key}: expected an object")
+        return value
     if isinstance(default, bool):
         return bool(value)
     if isinstance(default, (int, float)):

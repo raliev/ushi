@@ -348,6 +348,16 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
         "  - Say in the footer that an external transcript was used for speaker attribution.\n") \
         if ext_files_meeting else "")
 
+    try:
+        import voiceid
+        vb = voiceid.beautify_block(voiceid.load_sidecar(project_dir(project), sid), voiceid.banks_for(project))
+    except Exception:
+        vb = ""
+    if vb:
+        ext_block += ("- Speakers recognized by VOICE against the project's voice bank (the [Speaker N] numbers of "
+                      "the transcript). Use these names for those speakers; 'confirmed' and 'sure' ones are reliable, "
+                      "'probably' ones need support from the content:\n" + vb + "\n")
+
     alt_files = S.alt_transcripts(project, sid)
     if alt_files:
         ext_block += (

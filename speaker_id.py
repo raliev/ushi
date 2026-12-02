@@ -75,19 +75,46 @@ class LiveSpeakers:
     A voice gets its number once it has MIN_SPEAKER_SEC of speech; until then (None) the line
     keeps its plain label. The end of the session re-clusters everything word by word."""
 
-    def __init__(self, embedder, threshold=0.7, num_speakers=None):
+    def __init__(self, embedder, threshold=0.7, num_speakers=None, gallery=None):
         self.embedder, self.threshold, self.num_speakers = embedder, threshold, num_speakers
         self.sums: list[np.ndarray] = []    # per voice: sum of the phrase vectors
         self.counts: list[int] = []
         self.speech: list[float] = []       # seconds of speech
         self.numbers: dict[int, int] = {}   # voice → speaker number, once it has enough speech
+        # Voice banks (voicebank.Gallery): a voice that matches a known person shows its name
+        self.gallery = gallery if gallery is not None and len(gallery) else None
+        self.person_sums: list[np.ndarray] = []   # per voice: summed scores against the bank's people
+        self.names: dict[int, str] = {}
+
+    def _name(self, voice: int, vec: np.ndarray) -> str | None:
+        """The bank person a live voice is, once 3+ of its phrases agree (else None)."""
+        if self.gallery is None:
+            return None
+        while len(self.person_sums) <= voice:
+            self.person_sums.append(np.zeros(len(self.gallery), dtype=np.float32))
+        self.person_sums[voice] += self.gallery.score_windows(vec[None, :])[0]
+        if voice in self.names or self.counts[voice] < 3:
+            return self.names.get(voice)
+        mean = self.person_sums[voice] / self.counts[voice]
+        order = np.argsort(-mean)
+        best = int(order[0])
+        second = float(mean[order[1]]) if len(mean) > 1 else -1.0
+        cal = self.gallery.calibration
+        p = self.gallery.people[best]
+        if p["kind"] == "named" and mean[best] >= cal["live"] and mean[best] - second >= cal["margin"] \
+                and p["name"] not in self.names.values():
+            self.names[voice] = p["name"]
+        return self.names.get(voice)
 
     def label(self, audio: np.ndarray, speech_sec: float) -> int | None:
         vec = self.embedder.embed(audio)
         dist = [1 - float(vec @ s) / n for s, n in zip(self.sums, self.counts)]
         if speech_sec < MIN_CLUSTER_SEC:
             known = [i for i in self.numbers]
-            return self.numbers[min(known, key=lambda i: dist[i])] if known else None
+            if not known:
+                return None
+            v = min(known, key=lambda i: dist[i])
+            return self.names.get(v) or self.numbers[v]
         best = int(np.argmin(dist)) if dist else -1
         full = self.num_speakers is not None and len(self.numbers) >= self.num_speakers
         if full:
@@ -100,9 +127,10 @@ class LiveSpeakers:
         self.sums[best] += vec
         self.counts[best] += 1
         self.speech[best] += speech_sec
-        if best not in self.numbers and (self.speech[best] >= MIN_SPEAKER_SEC or self.num_speakers):
+        name = self._name(best, vec)
+        if best not in self.numbers and (self.speech[best] >= MIN_SPEAKER_SEC or self.num_speakers or name):
             self.numbers[best] = len(self.numbers) + 1
-        return self.numbers.get(best)
+        return name or self.numbers.get(best)
 
 
 def cluster_and_label(windows, num_speakers=None, threshold=0.7):

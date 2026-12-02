@@ -6,6 +6,20 @@ Local, real-time speech-to-text with screen capture. Narrate what you're doing o
 
 > 📝 **Article about this project:** [hybrismart.com](https://hybrismart.com/2026/10/25/voice-screen-local-models-en/) (also in [Russian](https://hybrismart.com/2026/10/25/voice-screen-local-models/) and [Ukrainian](https://hybrismart.com/2026/10/25/voice-screen-local-models-ua/)) · 🎬 [Demo video](https://www.youtube.com/watch?v=Jt3NA4wziVs)
 
+**[⬇ Download the app](https://github.com/raliev/ushi/releases/latest)** for macOS, Windows or Linux -- everything is inside, nothing else to install ([details](#download)).
+
+## What it does
+
+- **Transcribes on your computer.** Your microphone, a call in Teams, Zoom or Meet, an audio or video file, or a whole queue of YouTube links. Russian, English and many other languages. The audio never leaves the machine.
+- **Knows who is speaking.** Speakers are told apart while you record. Name a voice once, and ushi recognizes that person by voice in the next meetings.
+- **Handles calls on speakers.** When your microphone picks up the other side of a call, their words aren't written down a second time as yours.
+- **Keeps what was on screen.** Screenshots on a hotkey, or automatically whenever the slide or scene changes, placed next to the words they belong to. Their text is read too.
+- **Turns a recording into a document.** A readable annotated transcript with a summary, real names, topics and screenshots inline. You can also get a short summary, or a list of facts: who said what, and when.
+- **Answers questions about a meeting.** Chat about a recording, even while it is still running.
+- **Organizes work by project.** One project per client, with its own knowledge, terms and voices. Teams and Zoom transcripts you already have can be imported.
+- **Works with the AI you choose.** Claude Code, or an LLM API: Gemini, OpenAI, Anthropic, OpenRouter, DeepSeek, a company gateway such as EPAM DIAL, or a local model in Ollama or LM Studio. You can keep several and switch between them.
+- **macOS, Windows and Linux**, with an English or Russian interface.
+
 ![ushi web UI: a TED talk recorded with auto frames -- the Beautified transcript with speakers, sections and slides inline; on the right, the auto frames with their classes](assets/web-ui.png)
 
 ## Download
@@ -22,7 +36,7 @@ The easiest way is the app: the web UI in its own window, with Python and all de
 | Linux (x64) | `ushi-<version>-x86_64.AppImage` | glibc 2.35+ (Ubuntu 22.04+), `libportaudio2` |
 
 - **Models** are not inside: each one is downloaded on first use, with progress on screen; after that everything works offline.
-- **AI for Beautify and chat**: on first launch the app asks what to use -- [Claude Code](https://claude.com/claude-code) or an LLM API (Gemini, OpenAI, Anthropic, OpenRouter or any OpenAI-compatible server (DeepSeek, ...), including local Ollama and LM Studio). Recognition is always local.
+- **AI for Beautify and chat**: on first launch the app asks what to use -- [Claude Code](https://claude.com/claude-code) or an LLM API (Gemini, OpenAI, Anthropic, OpenRouter or any OpenAI-compatible server -- DeepSeek, a company gateway such as EPAM DIAL, local Ollama and LM Studio; several can be kept and switched). Recognition is always local.
 - **The builds aren't notarized / code-signed by Apple or Microsoft.** macOS (from 1.4.1 every version is signed with the same certificate, so permissions granted once survive updates): open the app the first time via right-click → **Open** (macOS 15+: System Settings → Privacy & Security → **Open Anyway**), or run `xattr -cr /Applications/ushi.app`. Windows: SmartScreen says "Windows protected your PC" -- **More info** → **Run anyway**.
 - **Linux**: `chmod +x ushi-*.AppImage` and run it (if it complains about FUSE: `sudo apt install libfuse2`). It transcribes the microphone, audio / video files and the Batch queue, and does Beautify, Summary, Facts and chat; global hotkeys, screenshots, screen auto frames and an app's audio are not available on Linux yet.
 - **Permissions** (macOS): Microphone, Screen Recording (screenshots), Accessibility (selected text capture) and, for an app's audio, System Audio Recording. **Help** in the app has shortcuts to these settings.
@@ -36,11 +50,16 @@ To run from source instead, see [Setup](#setup); to build the app yourself, [mac
 - [Silero VAD](https://github.com/snakers4/silero-vad): only speech is recognized; Russian/English auto-detection; `[HH:MM:SS]` timestamps taken from the audio, so they stay right even when recognition lags behind.
 - Term hints from the project notes (`--vocab-file`) and "heard → meant" corrections.
 - **Several engines at once** (Engine → *Also*, `--extra-engines gigaam,parakeet`): the others' lines go to `transcripts/alt/`, and Beautify compares them with the main transcript and keeps the better wording. Slower and needs more memory.
-- Optional speaker diarization ([SpeechBrain](https://github.com/speechbrain/speechbrain) ECAPA-TDNN), re-computable later without re-recording.
+- Optional speaker diarization ([SpeechBrain](https://github.com/speechbrain/speechbrain) ECAPA-TDNN): lines get speaker numbers live while recording, and the whole meeting is re-clustered when it ends; re-computable later without re-recording.
+
+**Speakers and voices.**
+- **Voice bank**: speakers are named by voice, not only numbered. Every project keeps the voices it has heard, and a **personal** bank keeps yours and those of people you meet in every project. See [Voice bank](#voice-bank).
+- Name a voice once (click a speaker in the transcript, or **This is me**) and the next meetings are named by themselves. Names also come from an imported Teams transcript, the "Who said it" notes and, after your confirmation, Beautify's speaker names.
+- **Who spoke** bar above the transcript; each voice can be listened to, renamed, merged with another one, split in two, or exported to a `.ushivoices` file for a colleague.
 
 **Sources.**
 - Microphone (it also hears the speakers -- YouTube, a call on speakers).
-- One app's audio, e.g. Teams, Zoom, Meet in a browser -- alone or **app + mic** as `[Them]` / `[Me]` lines (Core Audio process taps on macOS 14.2+, WASAPI process loopback on Windows). Works with headphones.
+- One app's audio, e.g. Teams, Zoom, Meet in a browser -- alone or **app + mic** as `[Them]` / `[Me]` lines (Core Audio process taps on macOS 14.2+, WASAPI process loopback on Windows). Works with headphones, and on speakers too: the call leaking into the mic is recognized and dropped instead of becoming `[Me]`, while your own voice over it is kept (`--no-echo-filter` turns it off).
 - Audio and video files: real-time with a player, or in the background as fast as recognition goes; a start/end range; frames taken straight from the video.
 - **Batch**: a queue of YouTube links or video streams (`.m3u8`, or a pasted *Copy as cURL* for a video behind a login) → download (yt-dlp, subtitles as a second source) → transcribe → Beautify, each in its own project.
 
@@ -62,6 +81,8 @@ To run from source instead, see [Setup](#setup); to build the app yourself, [mac
 - Live transcript, screenshots and frames panels, Start/Stop/Cut, auto-stop that can be moved while recording; English or Russian UI.
 - **Beautify**: a full annotated HTML transcript -- a summary at the top (agreed, discussed, new and important, who said what, next steps), real speaker names, SUMMARY callouts (NEW / CONFIRMS / UPDATES in update runs), screenshots inline. Versions with logs and prompts; prompts editable per project; long transcripts processed in parts; a self-contained export with embedded images.
 - **Ask**: chat about the recording while it is still running.
+- **Beautify through an LLM API**: *Cancel* really stops the model (a local one no longer runs on for an hour); a model that starts going round in circles is stopped with a clear error; **Layout → App builds the frame** lets small local models write only the conversation, while the app builds the title, header, speakers and footer.
+- **Several OpenAI-compatible endpoints** (DeepSeek, EPAM DIAL, a vLLM box, ...), each with its own name, host, model and key; switch between them in Settings → AI.
 - **Notes** per project (who's who, terms, corrections, "who said it"), and an **external transcript** (Teams `.vtt`/`.docx`/`.txt`/`.srt`, YouTube subtitles) merged in: names from it, terms and times from ushi.
 - Everything also works from the console (`main.py`, `beautify.py`, `batch.py`, `process_transcript.py`).
 
@@ -274,7 +295,7 @@ VOICE_REC_PYTHON=/path/to/python ./webui.sh --port 9000 --no-browser
   - **Embed images** (next to *Open*) saves the shown version as `vN-emb.html` with every image embedded as a `data:` URI: one file that opens anywhere, to share without the `screenshots/` and `frames/` folders.
 - **Ask**: chat about the transcript (live or saved) while recording keeps running. It follows up with only the new lines.
 - **Notes**: one file per project, `projects/<name>/notes.md`, sent with every Beautify and Ask request as authoritative context: who's who, the client, terms that are often misheard. Edits are saved as you type.
-- **AI**: Beautify and Ask run through Claude Code, or through an LLM API (Settings → AI): Gemini, OpenAI, Anthropic, OpenRouter, a local model in **Ollama** or **LM Studio** (no key; *Test* lists the installed models), or any OpenAI-compatible host (vLLM, llama.cpp server, a gateway).
+- **AI**: Beautify and Ask run through Claude Code, or through an LLM API (Settings → AI): Gemini, OpenAI, Anthropic, OpenRouter, a local model in **Ollama** or **LM Studio** (no key; *Test* lists the installed models), or any OpenAI-compatible host (DeepSeek, vLLM, llama.cpp server, a company gateway such as EPAM DIAL). There can be several of those: each is its own card with a name, host, model and key, so switching is one click (the "Other (OpenAI-compatible)" card adds one). For local servers a *Thinking* switch turns the model's thinking off (faster, and a long transcript can't run out of context while it thinks). With an API, the Beautify menu also has **Layout**: *Model writes the whole document*, or *App builds the frame* for small models that copy the style example instead of writing up the transcript. *Cancel* closes the request, so the server stops generating too, and a reply that starts repeating itself is stopped.
 - **Language**: English or Russian (the EN | RU switch in the top bar; `web/i18n.js`). The default follows the browser.
 
 **Security.** The server has no login, so it only answers requests addressed to `127.0.0.1` / `localhost` (DNS rebinding) whose `Origin`, when a browser sends one, is the UI itself (other web pages can't drive it or open its WebSocket). Files under `/files/` are served with `script-src 'none'`. Beautify's Claude Code may write only into the session's folder (the transcript is untrusted input). To open the UI from another machine: `--host 0.0.0.0 --allow-host <name>` -- anyone who can reach the port then controls it.
@@ -289,6 +310,25 @@ Per-project settings (gear icon) live in `projects/<name>/project.json`:
 - *Who said it*: adds `- "quote" <-- Name  (at HH:MM:SS)` under `## Who said it`. Beautify attributes that turn to the person and uses it to recognise the same voice elsewhere; an *Update* run re-checks speakers in the existing part as well. Names already known (from these lines or an external transcript) are suggested.
 
 **External transcript.** Another tool's transcript of the same meeting (e.g. Microsoft Teams: `.vtt`, `.docx`, `.txt`, `.srt`) can be uploaded or dropped in the Notes tab. It usually has reliable speaker names but garbled brands and terms, while ours is the other way round, so Beautify merges the two: speakers from the external one, terms and times from ours, and anything ours missed recovered from it. Files go to `projects/<name>/external/` (the original, a normalized `<name>.transcript.txt` with merged `[HH:MM:SS] Speaker: text` turns, and `index.json`). Each file belongs to the session that was open when it was uploaded; click its label to use it for all sessions of the project instead. Ask is told about it too.
+
+### Voice bank
+
+With **Speakers** on, the meeting's speakers are not only numbered but named by voice. Every project has a bank of the voices heard in it (`<project folder>/ushi/voices/`), and there is one **personal** bank for your own voice and people you meet across projects (`.webui/personal-voices/`, or `$USHI_PERSONAL_VOICES`). Each confirmed meeting teaches the bank, so the next ones are named by themselves.
+
+- **Naming**: click a speaker in the transcript → a name, *Same as…*, *New person* or **This is me** (your personal bank). The **Who spoke** bar above the transcript shows who was recognized and how sure; unsure matches are suggestions until you confirm them (*Confirm all*).
+- **Where names come from**: your own choices; an imported Teams transcript (its names put on the matching voices); "Who said it" notes; names heard in the speech (*Names found*, the AI suggests, you confirm); Beautify's speaker names, which wait for your confirmation unless you let them teach the bank.
+- **Project voices / Personal voices** (Projects page): listen to a voice, see what it said, rename, *Merge into…*, *Split in two*, delete. **Learn from old meetings** goes through the project's earlier recordings; **Re-identify all meetings** names them again with the current voices; **Check quality** tests the bank on its own meetings and tunes how sure it must be.
+- **Share**: *Export* writes a `.ushivoices` file (optionally with the short voice recordings) for a colleague or another project; *Import* merges one in, nothing is replaced.
+
+Transcript files keep `[Speaker N]`; names are applied when the transcript is read (`sessions/<sid>/speakers.json`). From the console:
+
+```bash
+python main.py myproject --speakers auto --voice-bank <project folder>/ushi/voices --voice-bank .webui/personal-voices   # --no-voice-learn: name, but don't learn
+python voices.py list                                   # people in the default project's bank
+python voices.py identify <project dir> <session id> --learn
+python voices.py export team.ushivoices --clips         # / import team.ushivoices
+python voices.py eval                                   # leave-one-meeting-out check of the thresholds
+```
 
 Beautify also works from the console:
 
@@ -471,7 +511,11 @@ Key constants in `main.py`:
 | `select_frames.py` | Score scenes against the transcript, keep the best N visible (hide the rest) |
 | `bench_asr.py` | Compare engines on a recording: speed, memory, WER/CER |
 | `screenshot_helper.swift` | Native macOS helper for global hotkeys and screen capture |
-| `speaker_id.py` | Speaker embedding (ECAPA-TDNN) and agglomerative clustering |
+| `speaker_id.py` | Speaker embedding (ECAPA-TDNN) and agglomerative clustering; live speaker numbers while recording |
+| `voicebank.py` | Voice banks (project and personal): people, voice samples, matching a meeting's speakers to them |
+| `voiceid.py` | Names one meeting's speakers from the banks, Teams transcript, notes and Beautify; learns from it |
+| `voices.py` | Voice banks from the console: list, identify, export / import `.ushivoices`, evaluate |
+| `echo_gate.py` | app + mic: drops the call's audio leaking into the microphone |
 | `rediarize.py` | Re-run diarization on saved sessions with different parameters |
 | `process_transcript.py` | LLM-based transcript cleanup and HTML generation |
 | `server.py` | Web UI server (FastAPI + WebSocket); drives `main.py`, Beautify and chat |
@@ -486,11 +530,13 @@ Key constants in `main.py`:
 | `image_notes.py` | Screen notes for Beautify: OCR / vision descriptions (Describe) of images, condensed |
 | `media_file.py` | Audio/video files as a source: probing, time range, frames from the video |
 | `batch.py` | Batch queue (YouTube, `.m3u8`, cURL): download → transcribe → Beautify (also a console tool) |
-| `llm_api.py` | Beautify / chat through an LLM API (OpenAI-compatible protocol), provider settings and keys |
+| `llm_api.py` | Beautify / chat through an LLM API (OpenAI-compatible protocol): providers, several custom endpoints, keys |
 | `downloads.py` | Progress of models downloaded on first use |
 | `claude_cli.py` | Helpers for headless `claude -p` (stream-json parsing, progress labels) |
 | `sessions.py` | Transcript parsing, session listing, settings, notes (corrections, speakers), beautify manifests |
 | `external.py` | External transcripts (Teams etc.): parsing, storage, binding to sessions |
+| `imports.py` | Import a meeting tool's transcript (`.vtt`, `.srt`, Teams `.docx`/`.txt`) as an ushi transcript |
+| `knowledge.py` | Facts, summaries and project knowledge |
 | `events.py` | Optional JSON-lines event stream from `main.py --events` |
 | `templates/annotated_transcript_style.html` | Default style reference for Beautify |
 | `requirements.txt` | Python dependencies (`packaging/requirements-windows*.txt` for Windows) |

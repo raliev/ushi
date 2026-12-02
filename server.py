@@ -46,6 +46,9 @@ import knowledge
 import native_helpers
 import select_frames as SF
 import sessions as S
+import numpy as np
+import voicebank as VB
+import voiceid as VI
 
 ENGINES = ("whisper", "gigaam", "parakeet")   # main.py --engine (see asr_engines.py)
 
@@ -241,6 +244,11 @@ class Recorder:
         if speakers != "off":
             cmd += ["--speakers", speakers]
             self.diarization = True
+            if settings.get("voice_bank", True):
+                for b in VI.banks_for(project):
+                    cmd += ["--voice-bank", str(b.root)]
+                if settings.get("voice_learn") is False:
+                    cmd.append("--no-voice-learn")
         if opts.get("save_audio"):
             cmd.append("--save-audio")
         if opts.get("auto_frames"):
@@ -786,6 +794,8 @@ class BeautifyJobs:
                    finished=time.time(), record=rec)
         self.step(job, {"done": "Finished", "failed": "Failed", "cancelled": "Cancelled"}[rec["status"]])
         hub.emit({"type": "session_changed", "project": job["project"], "sid": job["sid"]})
+        if rec["status"] == "done":
+            _voices_after_beautify(job["project"], job["sid"])
         if recorder.active and recorder.project == job["project"] and recorder.sid == job["sid"]:
             for shot in recorder.shots.values():
                 if shot["name"] in rec.get("screenshots", []) and rec["status"] == "done":
@@ -1269,7 +1279,9 @@ async def ai_get():
 
 @app.post("/api/ai")
 async def ai_set(data: dict = Body(...)):
-    """{engine: claude|api, provider, model, chat_model?, base_url, api_key?, clear_key?}"""
+    """{engine: claude|api, provider, model, chat_model?, base_url, api_key?, clear_key?}
+    provider: an OpenAI-compatible endpoint ("custom", "custom-2", ...) also takes name;
+    "new" adds one."""
     settings = S.load_settings()
     engine = data.get("engine", "claude")
     if engine not in ("claude", "api"):
@@ -1277,8 +1289,28 @@ async def ai_set(data: dict = Body(...)):
     upd = {"beautify_engine": engine, "ai_setup_done": True}
     if engine == "api":
         provider = data.get("provider") or "gemini"
-        if provider not in llm_api.PROVIDERS:
+        eps = llm_api.endpoints(settings)
+        if provider == llm_api.NEW:
+            provider = llm_api.new_endpoint_id(settings)
+        elif not (provider in llm_api.PROVIDERS and provider != "custom" or provider in eps):
             _err(ValueError("Unknown provider"))
+        if llm_api.is_custom(provider):
+            base_url = llm_api.normalize_base_url(provider, data.get("base_url") or "")
+            if not base_url:
+                _err(ValueError("Enter the host (base URL)"))
+            old = eps.get(provider, {})
+            eps[provider] = {"name": (data.get("name") or "").strip() or llm_api._host_name(base_url),
+                             "base_url": base_url, "model": (data.get("model") or "").strip(),
+                             "chat_model": (data["chat_model"] if "chat_model" in data else old.get("chat_model") or "").strip(),
+                             "thinking": bool(data["thinking"]) if "thinking" in data else old.get("thinking") is not False}
+            # The endpoint keeps its host and models: nothing in api_* to go stale
+            upd.update(api_provider=provider, api_endpoints=eps, api_model="", api_chat_model="", api_base_url="")
+            if data.get("api_key"):
+                llm_api.set_key(provider, data["api_key"])
+            elif data.get("clear_key"):
+                llm_api.set_key(provider, None)
+            S.save_settings(upd)
+            return await ai_get()
         upd.update(api_provider=provider, api_model=(data.get("model") or "").strip(),
                    api_base_url=llm_api.normalize_base_url(provider, data.get("base_url") or ""))
         if "thinking" in data:
@@ -1292,6 +1324,21 @@ async def ai_set(data: dict = Body(...)):
         elif data.get("clear_key"):
             llm_api.set_key(provider, None)
     S.save_settings(upd)
+    return await ai_get()
+
+
+@app.delete("/api/ai/endpoints/{eid}")
+async def ai_endpoint_delete(eid: str):
+    """Forget an OpenAI-compatible endpoint and its key."""
+    settings = S.load_settings()
+    eps = llm_api.endpoints(settings)
+    if eid not in eps:
+        _err(ValueError("Unknown endpoint"))
+    if settings.get("beautify_engine") == "api" and settings.get("api_provider") == eid:
+        _err(ValueError("This endpoint is in use: choose another AI first"))
+    eps.pop(eid)
+    llm_api.set_key(eid, None)
+    S.save_settings({"api_endpoints": eps})
     return await ai_get()
 
 
@@ -1343,13 +1390,15 @@ async def ai_test_claude():
 @app.post("/api/ai/test")
 async def ai_test(data: dict = Body(...)):
     provider = data.get("provider") or "gemini"
-    if provider not in llm_api.PROVIDERS:
+    if provider == llm_api.NEW:
+        provider = "custom-new"     # no saved key, no saved host
+    elif not (provider in llm_api.PROVIDERS or llm_api.is_custom(provider)):
         _err(ValueError("Unknown provider"))
     cfg = llm_api.config({"api_provider": provider, "api_model": data.get("model") or "",
                           "api_base_url": data.get("base_url") or ""})
     if data.get("api_key"):
         cfg["key"] = data["api_key"].strip()
-    if not cfg["key"] and provider != "custom":
+    if not cfg["key"] and not llm_api.local_provider(provider):
         return {"ok": False, "error": "Enter the API key"}
     return await asyncio.to_thread(llm_api.test, cfg)
 
@@ -1498,6 +1547,12 @@ async def session(project: str, sid: str):
         data = await asyncio.to_thread(S.load_session, project, sid)
     except ValueError as e:
         _err(e)
+    try:
+        side = VI.load_sidecar(S.project_dir(project), sid)
+        if side:
+            data["voices"] = {str(k): v for k, v in VI.apply_names(data["entries"], side, VI.banks_for(project)).items()}
+    except Exception as e:
+        print(f"[voices] {project}/{sid}: {e}", file=sys.stderr)
     return data
 
 
@@ -1553,6 +1608,8 @@ async def notes_speaker(project: str, data: dict = Body(...)):
         _err(ValueError("Both the quote and the speaker are needed"))
     text = S.add_speaker(project, quote, speaker, (data.get("time") or "").strip())
     hub.emit({"type": "notes", "project": project, "text": text})
+    if data.get("time"):
+        _voices_after_external(project, None)     # the note names a voice: re-identify the sessions
     return {"text": text}
 
 
@@ -1866,6 +1923,369 @@ async def folder_import_queue(fid: str, data: dict = Body(...)):
 
 # ── Facts and summary of a session ───────────────────────────────────────────
 
+# ── Voice banks (voicebank.py, voiceid.py) ────────────────────────────────────
+
+def _emit_threadsafe(loop, msg: dict):
+    try:
+        loop.call_soon_threadsafe(hub.emit, msg)
+    except RuntimeError:        # the server is shutting down
+        pass
+
+
+def _voice_banks(folder: str = "", project: str = "") -> list:
+    try:
+        return VI.banks_for(project) if project else VI.banks_for_folder(S.get_folder(folder or None))
+    except (ValueError, VB.BankError) as e:
+        _err(e)
+
+
+def _bank(folder: str, bank: str):
+    banks = _voice_banks(folder)
+    return banks[1] if bank == "personal" else banks[0]
+
+
+def _session_speakers(project: str, sid: str) -> dict:
+    pdir = S.project_dir(project)
+    banks = VI.banks_for(project)
+    side = VI.load_sidecar(pdir, sid)
+    has_data = VI.pickle_path(pdir, sid).exists()
+    if (not side or not side.get("clusters")) and has_data:
+        side = VI.identify(pdir, sid, banks)
+    people = [{"id": p["id"], "name": p["name"], "kind": p["kind"], "bank": b.kind, "me": p.get("me", False),
+               "aliases": p.get("aliases", [])}
+              for b in banks for p in b.people.values()]
+    clips = {}
+    cdir = VI.session_dir(pdir, sid) / "voice_clips"
+    if cdir.is_dir():
+        for f in sorted(cdir.glob("*.wav")):
+            clips.setdefault(f.stem.split("_")[0], []).append(f.name)
+    return {"available": has_data, "sidecar": side, "names": {str(k): v for k, v in VI.names_for(side, banks).items()},
+            "people": people, "clips": clips,
+            "banks": {b.kind: {"path": str(b.root), "people": sum(1 for p in b.people.values() if p["kind"] == "named")}
+                      for b in banks}}
+
+
+def _trust_beautify() -> bool:
+    return bool(S.load_settings().get("voice_learn_beautify"))
+
+
+def _voices_after_beautify(project: str, sid: str):
+    """Beautify named the speakers by content: offer those names on the session's speakers
+    (they teach the bank on Confirm, or by themselves when backed by another signal)."""
+    pdir = S.project_dir(project)
+    if not VI.pickle_path(pdir, sid).exists():
+        return
+    loop = asyncio.get_running_loop()
+
+    def work():
+        try:
+            banks = VI.banks_for(project)
+            side = VI.identify(pdir, sid, banks, trust_beautify=_trust_beautify())
+            if side:
+                VI.learn(pdir, sid, banks, side=side, trust_beautify=_trust_beautify())
+                _emit_threadsafe(loop, {"type": "speakers", "project": project, "sid": sid})
+        except Exception as e:
+            print(f"[voices] after Beautify {project}/{sid}: {e}", file=sys.stderr)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _voices_after_external(project: str, sid: str | None):
+    """A Teams transcript was added/bound: name that session's speakers (and learn) in the background."""
+    pdir = S.project_dir(project)
+    sids = [sid] if sid else [p.stem[len("session_"):] for p in pdir.glob("session_*.pkl")]
+    loop = asyncio.get_running_loop()
+
+    def work():
+        for x in sids:
+            try:
+                if VI.pickle_path(pdir, x).exists():
+                    banks = VI.banks_for(project)
+                    side = VI.identify(pdir, x, banks, trust_beautify=_trust_beautify())
+                    if side:
+                        VI.learn(pdir, x, banks, side=side, trust_beautify=_trust_beautify())
+                        _emit_threadsafe(loop, {"type": "speakers", "project": project, "sid": x})
+            except Exception as e:
+                print(f"[voices] {project}/{x}: {e}", file=sys.stderr)
+    threading.Thread(target=work, daemon=True).start()
+
+
+@app.get("/api/projects/{project}/sessions/{sid}/speakers")
+async def speakers_get(project: str, sid: str):
+    try:
+        return await asyncio.to_thread(_session_speakers, project, sid)
+    except (ValueError, VB.BankError) as e:
+        _err(e)
+
+
+@app.post("/api/projects/{project}/sessions/{sid}/speakers")
+async def speakers_op(project: str, sid: str, data: dict = Body(...)):
+    if recorder.active and recorder.project == project and recorder.sid == sid:
+        _err(ValueError("The session is still being recorded"))
+
+    def run():
+        VI.apply_op(S.project_dir(project), sid, VI.banks_for(project), data, trust_beautify=_trust_beautify())
+        return _session_speakers(project, sid)
+    try:
+        out = await asyncio.to_thread(run)
+    except (ValueError, VB.BankError) as e:
+        _err(e)
+    hub.emit({"type": "speakers", "project": project, "sid": sid})
+    return out
+
+
+@app.post("/api/projects/{project}/sessions/{sid}/speakers/identify")
+async def speakers_identify(project: str, sid: str, data: dict = Body(default={})):
+    """Re-identify from the current banks; names=true also asks the LLM for names heard in the speech."""
+    pdir = S.project_dir(project)
+    if data.get("names"):
+        settings = S.load_settings()
+        ai = llm_api.status(settings, bool(claude_cli.claude_binary()))
+        cfg = llm_api.config(settings)
+        if llm_api.problem(cfg):
+            _err(RuntimeError(f"Names from speech need the AI API: {llm_api.problem(cfg)} (Settings → AI)"))
+        text = S.transcript_path(project, sid).read_text(encoding="utf-8", errors="replace")
+        if len(text) > 120_000:
+            text = text[:60_000] + "\n…\n" + text[-60_000:]
+        known = [p["name"] for b in VI.banks_for(project) for p in b.people.values() if p["kind"] == "named"]
+        try:
+            reply = await asyncio.to_thread(llm_api.stream, cfg, VI.name_evidence_prompt(text, known))
+        except Exception as e:
+            _err(RuntimeError(f"Names from speech: {llm_api.explain(e)}"))
+        items = VI.parse_name_evidence(reply)
+        side = VI.load_sidecar(pdir, sid) or {}
+        side["name_evidence"] = items
+        VI.save_sidecar(pdir, sid, side)
+
+    def run():
+        banks = VI.banks_for(project)
+        side = VI.identify(pdir, sid, banks, trust_beautify=_trust_beautify())
+        if side is None:
+            raise ValueError("This session has no speaker data (record with Speakers on)")
+        if data.get("learn", True):
+            VI.learn(pdir, sid, banks, side=side, trust_beautify=_trust_beautify())
+        return _session_speakers(project, sid)
+    try:
+        out = await asyncio.to_thread(run)
+    except (ValueError, VB.BankError) as e:
+        _err(e)
+    hub.emit({"type": "speakers", "project": project, "sid": sid})
+    return out
+
+
+@app.get("/api/projects/{project}/sessions/{sid}/speakers/clip/{name}")
+async def speakers_clip(project: str, sid: str, name: str):
+    if not re.fullmatch(r"\d+_\d+\.wav", name):
+        raise HTTPException(404)
+    p = VI.session_dir(S.project_dir(project), S.safe_name(sid)) / "voice_clips" / name
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, media_type="audio/wav")
+
+
+@app.get("/api/voices")
+async def voices_get(folder: str = ""):
+    """Both banks a project folder uses: its own and the personal one."""
+    def run():
+        banks = _voice_banks(folder)
+        find = VI.pdir_finder()
+        pubs = []
+        for b in banks:
+            pub = b.public()
+            for p in pub["people"] + pub["anonymous"]:
+                p["listen"] = VI.can_listen(b, p["id"], find)
+            pubs.append(pub)
+        return {"folder": folder or S.DEFAULT_FOLDER, "project": pubs[0], "personal": pubs[1],
+                "learn_beautify": _trust_beautify(),
+                "job": voice_jobs.get(folder or S.DEFAULT_FOLDER)}
+    return await asyncio.to_thread(run)
+
+
+@app.post("/api/voices/people")
+async def voices_people(folder: str = "", data: dict = Body(...)):
+    """op: create {name} | rename {person, name, aliases?} | merge {person, into} | split {person} |
+    delete {person} | me {person} | move {person} (to the other bank)."""
+    op, pid = data.get("op"), data.get("person")
+
+    def run():
+        banks = _voice_banks(folder)
+        b = banks[1] if data.get("bank") == "personal" else banks[0]
+        other = banks[0] if b is banks[1] else banks[1]
+        with b.edit():
+            if op == "create":
+                b.add_person(data.get("name") or "")
+            elif op == "rename":
+                b.rename(pid, data.get("name") or "", data.get("aliases"))
+            elif op == "merge":
+                b.merge_people(data.get("into"), pid)
+            elif op == "split":
+                if not b.split_person(pid):
+                    raise VB.BankError("Not enough samples to split this voice")
+            elif op == "delete":
+                b.delete_person(pid)
+            elif op == "me":
+                b.set_me(pid)
+            elif op == "move":
+                pid2 = b.resolve(pid)
+                p = b.people.get(pid2)
+                if not p:
+                    raise VB.BankError("No such person")
+                rows = b.person_rows(pid2)
+                vec, metas = b.vectors[rows], [b.samples[i] for i in rows]
+                clips = [(c.name, c.read_bytes()) for c in b.clips(pid2)]
+                with other.edit():
+                    if pid2 not in other.people:
+                        other.people[pid2] = dict(p)
+                    other.vectors = np.concatenate([other.vectors, vec]) if len(other.vectors) else vec
+                    other.samples += metas
+                    for n, blob in clips:
+                        other.add_clip(pid2, blob, session=n)
+                    other.log("move_in", person=pid2, samples=len(rows))
+                b.delete_person(pid2)
+            else:
+                raise VB.BankError(f"Unknown operation: {op}")
+        return {"project": banks[0].load().public(), "personal": banks[1].load().public()}
+    try:
+        return await asyncio.to_thread(run)
+    except (ValueError, VB.BankError) as e:
+        _err(e)
+
+
+@app.delete("/api/voices/samples")
+async def voices_forget(folder: str = "", bank: str = "project", session: str = "", origin: str = ""):
+    if not session and not origin:
+        _err(ValueError("Say which meeting or import to forget"))
+
+    def run():
+        b = _bank(folder, bank)
+        with b.edit():
+            n = b.forget(session=session or None, origin=origin or None)
+        return {"removed": n, "bank": b.public()}
+    return await asyncio.to_thread(run)
+
+
+@app.get("/api/voices/clip")
+async def voices_clip(folder: str = "", bank: str = "project", person: str = "", clip: str = ""):
+    """A person's voice clip; one is cut from a meeting's original recording when the bank has none."""
+    b = _bank(folder, bank)
+    for c in b.clips(person):
+        if c.name == clip or not clip:
+            return FileResponse(c, media_type="audio/wav")
+    made = await asyncio.to_thread(VI.make_person_clip, b, person, VI.pdir_finder()) if not clip else None
+    if made:
+        return FileResponse(made, media_type="audio/wav")
+    raise HTTPException(404, "No recording of this voice: its meetings were recorded without saving the audio")
+
+
+@app.get("/api/voices/person")
+async def voices_person(folder: str = "", bank: str = "project", person: str = ""):
+    """What a voice said (transcript lines at its samples' times) and whether it can be heard."""
+    b = _bank(folder, bank)
+    if b.resolve(person) not in b.people:
+        raise HTTPException(404, "No such voice")
+
+    def run():
+        find = VI.pdir_finder()
+        return {"examples": VI.person_examples(b, person, find), "listen": VI.can_listen(b, person, find),
+                "meetings": [{"meeting": k.rsplit("/", 1)[0], "sid": k.rsplit("/", 1)[-1],
+                              "seconds": round(sum(e - a for a, e in v), 1)}
+                             for k, v in VI.person_sessions(b, person).items()]}
+    return await asyncio.to_thread(run)
+
+
+@app.get("/api/voices/export")
+async def voices_export(folder: str = "", bank: str = "project", people: str = "", clips: int = 0):
+    b = _bank(folder, bank)
+    blob = await asyncio.to_thread(b.export, [p for p in people.split(",") if p] or None, bool(clips),
+                                   os.environ.get("USER", ""))
+    name = re.sub(r"[^\w.-]+", "_", (S.get_folder(folder or None)["name"] if bank != "personal" else "personal")) or "voices"
+    return Response(blob, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.ushivoices"'})
+
+
+_voice_imports: dict[str, dict] = {}
+
+
+@app.put("/api/voices/import")
+async def voices_import_plan(request: Request, folder: str = "", bank: str = "project"):
+    """Upload a .ushivoices file: returns what would happen (a token to apply it)."""
+    blob = await request.body()
+    banks = _voice_banks(folder)
+    b = banks[1] if bank == "personal" else banks[0]
+    try:
+        plan = await asyncio.to_thread(b.import_plan, blob, [x for x in banks if x is not b])
+    except VB.BankError as e:
+        _err(e)
+    token = uuid.uuid4().hex
+    _voice_imports.clear()      # one pending import at a time
+    _voice_imports[token] = {"blob": blob, "folder": folder, "bank": bank}
+    return {"token": token, **plan}
+
+
+@app.post("/api/voices/import/apply")
+async def voices_import_apply(data: dict = Body(...)):
+    pending = _voice_imports.pop(data.get("token") or "", None)
+    if not pending:
+        _err(ValueError("Upload the file again"))
+    banks = _voice_banks(pending["folder"])
+    b = banks[1] if pending["bank"] == "personal" else banks[0]
+
+    def run():
+        with b.edit():
+            return b.import_apply(pending["blob"], data.get("decisions") or {}, [x for x in banks if x is not b])
+    try:
+        res = await asyncio.to_thread(run)
+    except VB.BankError as e:
+        _err(e)
+    return {**res, "bank": b.public()}
+
+
+voice_jobs: dict[str, dict] = {}
+
+
+@app.post("/api/voices/rebuild")
+async def voices_rebuild(folder: str = "", data: dict = Body(default={})):
+    """mode "learn": go through every recorded session of the project folder, name what the Teams
+    transcripts / notes / bank can, and add the voices to the bank. mode "identify": only rename
+    the speakers of every session from the current bank (nothing is learned)."""
+    fid = folder or S.DEFAULT_FOLDER
+    if voice_jobs.get(fid, {}).get("status") == "running":
+        _err(ValueError("Already running"))
+    mode = "identify" if data.get("mode") == "identify" else "learn"
+    f = S.get_folder(fid)
+    root = S.transcripts_root(f)
+    items = sorted(((d.name, p.stem[len("session_"):]) for d in root.iterdir() if d.is_dir()
+                    for p in d.glob("session_*.pkl")), key=lambda x: x[1]) if root.is_dir() else []
+    job = {"status": "running", "mode": mode, "done": 0, "total": len(items), "errors": [], "started": time.time()}
+    voice_jobs[fid] = job
+    loop = asyncio.get_running_loop()
+
+    def work():
+        for project, sid in items:
+            try:
+                pdir = root / project
+                banks = VI.banks_for_folder(f)
+                side = VI.identify(pdir, sid, banks, trust_beautify=_trust_beautify())
+                if side and mode == "learn":
+                    VI.learn(pdir, sid, banks, side=side, trust_beautify=_trust_beautify())
+            except Exception as e:
+                job["errors"].append(f"{project}/{sid}: {e}")
+            job["done"] += 1
+            _emit_threadsafe(loop, {"type": "voices_job", "folder": fid, "job": dict(job)})
+        job["status"] = "done"
+        _emit_threadsafe(loop, {"type": "voices_job", "folder": fid, "job": dict(job)})
+    threading.Thread(target=work, daemon=True).start()
+    return job
+
+
+@app.get("/api/voices/eval")
+async def voices_eval(folder: str = "", save: int = 0):
+    banks = _voice_banks(folder)
+    rep = await asyncio.to_thread(VB.evaluate, [b for b in banks if b.exists], 0.02, bool(save))
+    rep.pop("trials_detail", None)
+    rep.pop("open_set_detail", None)
+    return rep
+
+
 class InsightJobs:
     """Extract facts / Generate only summary for one session (knowledge.generate), in the background."""
 
@@ -2115,6 +2535,7 @@ async def external_upload(project: str, request: Request, name: str, sid: str | 
         _err(ValueError(f"Can't read {name}: {e}"))
     state = _external_state(project)
     hub.emit({"type": "external", "project": project, **state})
+    _voices_after_external(project, sid or None)
     return state
 
 
