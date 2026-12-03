@@ -6,6 +6,7 @@
   "main": "main.js",
   "private": true,
   "author": "Rauf Aliev",
+  "license": "MIT",
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --mac dmg --arm64",
