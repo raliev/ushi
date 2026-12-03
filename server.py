@@ -186,6 +186,7 @@ class Recorder:
             if self.sid else {"versions": []},
             "visibility": S.load_visibility(self.project, self.sid) if self.sid
             else {"lines": [], "shots": [], "frames": []},
+            "comments": S.load_comments(self.project, self.sid) if self.sid else [],
         }
 
     def set_state(self, state: str, detail: str = ""):
@@ -2886,6 +2887,36 @@ async def visibility_set(project: str, sid: str, data: dict = Body(...)):
         vis = S.set_hidden(project, sid, kind, data["key"], bool(data.get("hidden")))
     hub.emit({"type": "visibility", "project": project, "sid": sid, "visibility": vis})
     return vis
+
+
+@app.post("/api/projects/{project}/sessions/{sid}/comments")
+async def comment_add(project: str, sid: str, data: dict = Body(...)):
+    """The user's own note at a moment of the session (live, or on a selected quote)."""
+    project, sid = S.safe_name(project), S.safe_name(sid)
+    try:
+        items = S.add_comment(project, sid, data.get("text") or "", (data.get("time") or "").strip(),
+                              data.get("quote") or "")
+    except ValueError as e:
+        _err(e)
+    hub.emit({"type": "comments", "project": project, "sid": sid, "comments": items})
+    return {"comments": items}
+
+
+@app.put("/api/projects/{project}/sessions/{sid}/comments/{cid}")
+async def comment_edit(project: str, sid: str, cid: str, data: dict = Body(...)):
+    """New text; an empty one deletes the comment."""
+    project, sid = S.safe_name(project), S.safe_name(sid)
+    try:
+        items = S.update_comment(project, sid, cid, data.get("text") or "")
+    except ValueError as e:
+        _err(e)
+    hub.emit({"type": "comments", "project": project, "sid": sid, "comments": items})
+    return {"comments": items}
+
+
+@app.delete("/api/projects/{project}/sessions/{sid}/comments/{cid}")
+async def comment_delete(project: str, sid: str, cid: str):
+    return await comment_edit(project, sid, cid, {"text": ""})
 
 
 @app.post("/api/projects/{project}/sessions/{sid}/hide-similar")

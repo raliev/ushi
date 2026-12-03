@@ -777,3 +777,25 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; height: 18px; 
 .spk-line-box { border-top: 1px solid var(--line); padding-top: 2px; margin-bottom: 4px; }
 .chk-line { display: flex; gap: 7px; align-items: center; font-size: 12.5px; color: var(--muted); margin-top: 8px; text-transform: none; letter-spacing: 0; font-weight: 500; }
 #whoBar .who-note { flex-basis: 100%; font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+/* ── The user's own notes: in the transcript, and the live note bar ── */
+.row.note-row { position: relative; margin: 6px 0; }
+.unote { border: 1.5px dashed color-mix(in srgb, var(--warn) 70%, transparent); background: var(--warn-soft); border-radius: 10px; padding: 7px 12px 9px; }
+.unote-k { font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--warn); margin-bottom: 3px; }
+.unote-k span { font-weight: 500; letter-spacing: .02em; text-transform: none; opacity: .85; }
+.unote-q { font-size: 12.5px; font-style: italic; color: var(--muted); border-left: 2px solid color-mix(in srgb, var(--warn) 45%, transparent); padding-left: 8px; margin: 2px 0 5px; overflow-wrap: anywhere; }
+.unote-text { font-size: 14.5px; line-height: 1.55; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; }
+.unote textarea { width: 100%; min-height: 54px; resize: vertical; font: inherit; font-size: 14.5px; line-height: 1.55; color: var(--ink); background: var(--raised); border: 1px solid var(--warn); border-radius: 7px; padding: 5px 8px; outline: none; }
+.unote-hint { font-size: 11px; color: var(--faint); margin-top: 3px; }
+.note-btn { width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; color: var(--muted); background: var(--raised); border: 1px solid var(--line); opacity: 0; transition: opacity .15s, color .15s; }
+.note-btn .ico { width: 15px; height: 15px; }
+.note-btn:hover { color: var(--ink); border-color: var(--line-strong); }
+.note-btn.del:hover { color: var(--rec); }
+.row.note-row:hover .note-btn, .note-btn:focus-visible { opacity: 1; }
+.row.note-row > .row-tools { top: 6px; right: 10px; }
+.note-bar { display: flex; align-items: flex-end; gap: 8px; margin: 0 14px 12px; padding: 7px 8px 7px 12px; border: 1.5px dashed color-mix(in srgb, var(--warn) 60%, var(--line)); border-radius: 12px; background: var(--panel); }
+.note-bar:focus-within { border-color: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+.note-bar-ico { color: var(--warn); font-size: 15px; line-height: 30px; }
+.note-bar textarea { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; resize: none; font: inherit; font-size: 14px; line-height: 1.45; padding: 5px 0; max-height: 120px; color: var(--ink); }
+.note-at { font-size: 11.5px; color: var(--warn); background: var(--warn-soft); border-radius: 6px; padding: 2px 7px; line-height: 20px; margin-bottom: 5px; white-space: nowrap; }
+.tab-body.has-note-bar .jump-live { bottom: 76px; }
