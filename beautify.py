@@ -258,7 +258,8 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
     write_rule = fill(P["write_full"], t_last=t_last)
     from_line = 1
     if mode == "update":
-        shutil.copyfile(sdir / prev["html"], out)
+        # Without the user's notes: the model must not take them for speech (finish() puts them back)
+        out.write_text(strip_notes((sdir / prev["html"]).read_text(encoding="utf-8", errors="replace")), encoding="utf-8")
         prev_t_last = prev.get("t_last", "")
         for i, l in enumerate(raw_lines, 1):
             m = re.match(r"^\[(\d{2}:\d{2}:\d{2})\]", l)
@@ -551,9 +552,11 @@ def finish(project: str, sid: str, v: int, status: str, **info) -> dict:
             if copied and NOT_FROM_TRANSCRIPT not in rec.get("warning", ""):
                 rec["warning"] = "; ".join(x for x in (rec.get("warning"), f"{NOT_FROM_TRANSCRIPT}: {copied}") if x)
             html, added = insert_frames(html, rec.get("frames", []), out.parent, rec.get("t_last", ""))
-            if added or 'id="ushi-frames"' in html:
+            html, noted = insert_notes(html, S.load_comments(project, sid), rec.get("t_last", ""))
+            if added or noted or 'id="ushi-frames"' in html or html != out.read_text(encoding="utf-8", errors="replace"):
                 out.write_text(html, encoding="utf-8")
             rec["frames_added"] = added
+            rec["notes_added"] = noted
             rec.update(html_stats(html, rec["screenshots"]))
             if rec["mode"] == "final":
                 rec["docs_copy"] = str(_copy_to_docs(project, sid, out, rec, manifest))
@@ -706,15 +709,13 @@ def split_long_lines(text: str, project: str = "", sid: str = "") -> str:
     return "".join(l + "\n" for l in out)
 
 
-def insert_frames(html: str, frames: list[dict], out_dir: Path, t_end: str = "") -> tuple[str, int]:
-    """Put every auto frame the document doesn't have yet into the turn it was on screen during
-    (the last turn that started at or before it), at the sentence at the same share of the turn's
-    time - one turn can be minutes of speech. Returns (html, frames added)."""
-    todo = [f for f in frames if Path(f["path"]).name not in html]
-    if not todo:
-        return (restyle(html) if "<figure" in html else html), 0
-    end = next((i for i in (html.rfind("<footer"), html.rfind("</main>"), html.rfind("</body>")) if i >= 0), len(html))
-    anchors: list[tuple[int, str, bool]] = []    # (position, time, is a turn); a section gets its first turn's time
+def _doc_end(html: str) -> int:
+    return next((i for i in (html.rfind("<footer"), html.rfind("</main>"), html.rfind("</body>")) if i >= 0), len(html))
+
+
+def _turn_anchors(html: str, end: int) -> list[tuple[int, str, bool]]:
+    """(position, time, is a turn) of every turn of the document; a section gets its first turn's time."""
+    anchors: list[tuple[int, str, bool]] = []
     sections: list[int] = []
     for m in ANCHOR_RE.finditer(html, 0, end):
         if m.group(1) == "section":
@@ -727,6 +728,18 @@ def insert_frames(html: str, frames: list[dict], out_dir: Path, t_end: str = "")
             tm = max(t.group(1), anchors[-1][1]) if anchors else t.group(1)
             anchors += [(p, tm, False) for p in sections] + [(m.start(), tm, True)]
             sections = []
+    return anchors
+
+
+def insert_frames(html: str, frames: list[dict], out_dir: Path, t_end: str = "") -> tuple[str, int]:
+    """Put every auto frame the document doesn't have yet into the turn it was on screen during
+    (the last turn that started at or before it), at the sentence at the same share of the turn's
+    time - one turn can be minutes of speech. Returns (html, frames added)."""
+    todo = [f for f in frames if Path(f["path"]).name not in html]
+    if not todo:
+        return (restyle(html) if "<figure" in html else html), 0
+    end = _doc_end(html)
+    anchors = _turn_anchors(html, end)
     boxed = [(m.start(), m.end()) for m in re.finditer(r"<(aside|figure)\b.*?</\1>", html, re.S | re.I)]
     at: dict[int, list] = {}        # position → [text before, figures, text after]
     for f in sorted(todo, key=lambda f: f["time"]):
@@ -756,6 +769,131 @@ def insert_frames(html: str, frames: list[dict], out_dir: Path, t_end: str = "")
         html = html[:pos] + before + "\n" + "\n".join(figs) + "\n" + after + html[pos:].lstrip(" ") if after \
             else html[:pos] + "\n" + "\n".join(figs) + "\n" + html[pos:]
     return restyle(html), len(todo)
+
+
+# The user's own comments (sessions.load_comments): not speech, so the model never sees them;
+# they go into the finished document as callouts, at the quote they were made on, or else
+# after the sentence that was being said at their time. Re-inserted on every run (the old ones
+# are taken out first), so an edited or deleted comment is right in the next version.
+NOTE_STYLE = ('<style id="ushi-notes">aside.ushi-note{margin:14px 0;padding:10px 14px 11px;border-radius:10px;'
+              'border:1.5px dashed #c98200;background:rgba(201,130,0,.08);font-size:.95em}'
+              'aside.ushi-note .ushi-note-k{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;font-size:.75em;'
+              'font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:#a86d00;margin-bottom:4px}'
+              'aside.ushi-note .ushi-note-k .time{font-weight:500;letter-spacing:0;opacity:.8}'
+              'aside.ushi-note .ushi-note-q{margin:0 0 6px;padding-left:9px;border-left:2px solid rgba(201,130,0,.45);'
+              'font-style:italic;opacity:.75}'
+              'aside.ushi-note p{margin:0;white-space:pre-wrap}'
+              '@media (prefers-color-scheme:dark){aside.ushi-note .ushi-note-k{color:#f5b84a}}</style>')
+NOTE_STYLE_RE = re.compile(r'<style id="ushi-notes">.*?</style>', re.S)
+NOTE_LABEL = {"ru": "Моя заметка · не звучало на встрече", "en": "My note · not said in the meeting"}
+# A note that split a paragraph (</p><aside><p>) is taken out with the split closed again
+NOTE_SPLIT_RE = re.compile(r'</p>\s*<aside class="ushi-note" data-split="1"[^>]*>.*?</aside>\s*<p\b[^>]*>', re.S | re.I)
+NOTE_RE = re.compile(r'<aside class="ushi-note"[^>]*>.*?</aside>', re.S | re.I)
+
+
+def strip_notes(html: str) -> str:
+    html = NOTE_SPLIT_RE.sub(" ", html)
+    return NOTE_STYLE_RE.sub("", NOTE_RE.sub("", html))
+
+
+def _norm_words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+def _quote_end(html: str, start: int, stop: int, quote: str) -> int | None:
+    """Where the quote (or most of it: the text in the document is cleaned up) ends in
+    html[start:stop], as a position in html; None if it isn't there."""
+    words = _norm_words(quote)
+    if not words:
+        return None
+    # The document's words with where each one ends in the html (tags and entities skipped)
+    doc: list[tuple[str, int]] = []
+    for seg in re.finditer(r"<[^>]*>|([^<]+)", html[start:stop]):
+        if seg.group(1) is None:
+            continue
+        txt = re.sub(r"&\w+;|&#\d+;", " ", seg.group(1))
+        for w in re.finditer(r"\w+", txt.lower()):
+            doc.append((w.group(0), start + seg.start() + w.end()))
+    if not doc:
+        return None
+    seq = [w for w, _ in doc]
+    n = len(words)
+    for size in sorted({n, min(n, 6), min(n, 4), min(n, 3)}, reverse=True):
+        if size < min(n, 3):
+            break
+        # the end of the quote first (the note is about what was said up to there), then its start
+        for head, piece in ((False, words[-size:]), (True, words[:size])):
+            for i in range(len(seq) - size + 1):
+                if seq[i:i + size] == piece:
+                    if head and size < n:
+                        j = min(len(doc) - 1, i + n - 1)       # about where the whole quote ends
+                        return doc[j][1]
+                    return doc[i + size - 1][1]
+    return None
+
+
+def insert_notes(html: str, notes: list[dict], t_end: str = "", lang: str = "") -> tuple[str, int]:
+    """Put the user's comments into the document as callouts (taking out the ones a previous
+    run put there). Returns (html, notes put in)."""
+    had = 'class="ushi-note"' in html or 'id="ushi-notes"' in html
+    html = strip_notes(html) if had else html
+    notes = [n for n in notes if (n.get("text") or "").strip()]
+    if not notes:
+        return html, 0
+    lang = lang or speech_lang(re.sub(r"<[^>]+>", " ", html[:200000]))
+    label = NOTE_LABEL.get(lang, NOTE_LABEL["en"])
+    end = _doc_end(html)
+    anchors = _turn_anchors(html, end)
+    boxed = [(m.start(), m.end()) for m in re.finditer(r"<(aside|figure)\b.*?</\1>", html, re.S | re.I)]
+    at: dict[int, list] = {}        # position → [text before, notes, text after]
+    for n in sorted(notes, key=lambda n: (n.get("time") or "99", n.get("created") or "")):
+        t = n.get("time") or ""
+        i = max((k for k, a in enumerate(anchors) if t and a[1] <= t), default=-1)
+        # The stretch of the document said at that time: from its first turn to the next later one
+        j = i
+        while j > 0 and anchors[j - 1][1] == anchors[i][1]:
+            j -= 1
+        start = anchors[j][0] if i >= 0 else 0
+        nxt = next((k for k in range(i + 1, len(anchors)) if anchors[k][1] > (anchors[i][1] if i >= 0 else "")), None)
+        stop = anchors[nxt][0] if nxt is not None else end
+        if not t:
+            start, stop = 0, end
+        target = None
+        if n.get("quote"):
+            target = _quote_end(html, start, stop, n["quote"])
+            if target is None and t:        # the model moved it: look in the turns around
+                lo = anchors[max(0, j - 2)][0] if anchors else 0
+                hi = anchors[nxt + 2][0] if nxt is not None and nxt + 2 < len(anchors) else end
+                target = _quote_end(html, lo, hi, n["quote"])
+                if target is not None:
+                    start, stop = lo, hi
+        if target is None:
+            if not t or i < 0:
+                target = stop if t else end
+            else:
+                t0 = _secs(anchors[i][1])
+                t1 = _secs(anchors[nxt][1]) if nxt is not None else (
+                    _secs(t_end) if t_end and t_end > anchors[i][1] else t0 + 60)
+                share = min(1.0, (_secs(t) - t0) / max(1, t1 - t0))
+                target = int(anchors[j][0] + share * (stop - anchors[j][0]))
+        # After what was being said: the first place to break at or after the target
+        points = [p for p in _break_points(html, start, stop, boxed)]
+        later = [p for p in points if p[0] >= target]
+        pos, before, after = (later[0] if later else points[-1]) if points else (stop, "", "")
+        when = f'<span class="time">{n["time"]}</span>' if t else ""
+        quote = f'<p class="ushi-note-q">{_esc(n["quote"])}</p>' if n.get("quote") else ""
+        at.setdefault(pos, [before, [], after])[1].append(
+            f'<aside class="ushi-note"{{split}} data-note="{_esc(n["id"])}"><div class="ushi-note-k">'
+            f'<span>✍ {label}</span>{when}</div>{quote}<p>{_esc(n["text"].strip())}</p></aside>')
+    for pos in sorted(at, reverse=True):
+        before, items, after = at[pos]
+        if after:
+            html = (html[:pos] + before + "\n" + "\n".join(x.replace("{split}", ' data-split="1"') for x in items)
+                    + "\n" + after + html[pos:].lstrip(" "))
+        else:
+            html = html[:pos] + "".join(x.replace("{split}", "") for x in items) + html[pos:]
+    html = html.replace("</head>", NOTE_STYLE + "</head>", 1) if "</head>" in html else NOTE_STYLE + html
+    return html, len(notes)
 
 
 def _esc(text: str) -> str:

@@ -61,6 +61,12 @@
         <div class="who-bar hidden" id="whoBar"></div>
         <div class="transcript" id="transcript"></div>
         <button class="jump-live hidden" id="jumpLive">↓ Jump to live</button>
+        <form class="note-bar hidden" id="noteBar" autocomplete="off">
+          <span class="note-bar-ico">✍</span>
+          <textarea id="noteInput" rows="1" placeholder="Add your note at this moment… (not part of the transcript)"></textarea>
+          <span class="note-at hidden" id="noteAt"></span>
+          <button type="submit" class="primary-btn" id="noteSend" style="height:30px;font-size:12.5px">Add note</button>
+        </form>
       </div>
 
       <div class="tab-body hidden" id="tab-summary">

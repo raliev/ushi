@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+from time import time_ns
 from datetime import datetime
 from pathlib import Path
 
@@ -855,6 +856,49 @@ def beautify_text(project: str, sid: str, frames: bool = True) -> str:
     return "".join(text + "\n" for _, text in kept)
 
 
+# ── The user's own comments on a session: kept apart from the transcript (Summary, facts and
+# the Beautify model never see them); Beautify puts them into the document as callouts. ──
+
+def comments_path(project: str, sid: str) -> Path:
+    return session_dir(project, sid) / "comments.json"
+
+
+def load_comments(project: str, sid: str) -> list[dict]:
+    items = _read_json(comments_path(project, sid), {"comments": []})["comments"]
+    return sorted((c for c in items if isinstance(c, dict) and c.get("id") and c.get("text")),
+                  key=lambda c: (c.get("time") or "", c.get("created") or ""))
+
+
+def _save_comments(project: str, sid: str, items: list[dict]) -> list[dict]:
+    _write_json(comments_path(project, sid), {"comments": items})
+    return load_comments(project, sid)
+
+
+def add_comment(project: str, sid: str, text: str, time: str = "", quote: str = "") -> list[dict]:
+    text = text.strip()
+    if not text:
+        raise ValueError("The comment is empty")
+    if time and not re.fullmatch(r"\d{2}:\d{2}:\d{2}", time):
+        raise ValueError("Bad time")
+    now = datetime.now().isoformat(timespec="seconds")
+    item = {"id": hashlib.sha1(f"{now}{time}{text}{time_ns()}".encode()).hexdigest()[:10],
+            "time": time, "quote": re.sub(r"\s+", " ", quote).strip()[:400], "text": text,
+            "created": now, "updated": now}
+    return _save_comments(project, sid, load_comments(project, sid) + [item])
+
+
+def update_comment(project: str, sid: str, cid: str, text: str) -> list[dict]:
+    """New text for a comment; an empty text deletes it."""
+    items = load_comments(project, sid)
+    if not any(c["id"] == cid for c in items):
+        raise ValueError("No such comment")
+    text = text.strip()
+    if not text:
+        return _save_comments(project, sid, [c for c in items if c["id"] != cid])
+    now = datetime.now().isoformat(timespec="seconds")
+    return _save_comments(project, sid, [{**c, "text": text, "updated": now} if c["id"] == cid else c for c in items])
+
+
 def load_session(project: str, sid: str) -> dict:
     path = transcript_path(project, sid)
     entries = parse_transcript(read_transcript(project, sid))
@@ -869,6 +913,7 @@ def load_session(project: str, sid: str) -> dict:
         "diarized": path.with_suffix(".raw.txt").exists(),
         "manifest": public_manifest(project, sid, manifest),
         "visibility": load_visibility(project, sid),
+        "comments": load_comments(project, sid),
     }
 
 

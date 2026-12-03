@@ -1299,9 +1299,10 @@ function renderTranscript() {
   }
   // Display in time order: markers are written when flushed, which can be after a phrase that started earlier.
   const items = entries.map((e, i) => ({ t: e.time, i, e }))
-    .concat(frameGroups().map((g, j) => ({ t: hms(g.scene.wall_start), i: -1, g })));
+    .concat(frameGroups().map((g, j) => ({ t: hms(g.scene.wall_start), i: -1, g })))
+    .concat(sessionNotes().map(c => ({ t: c.time || '~', i: 1e9, c })));
   items.sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.i - b.i));
-  box.innerHTML = items.map((x, i) => x.g ? frameRowHtml(x.g, false) : entryHtml(x.e, items[i - 1] && items[i - 1].e, false)).join('')
+  box.innerHTML = items.map((x, i) => x.c ? noteRowHtml(x.c) : x.g ? frameRowHtml(x.g, false) : entryHtml(x.e, items[i - 1] && items[i - 1].e, false)).join('')
     + '<div id="pipeline"></div><div id="ghost"></div>';
   renderChunks();
   renderGhost();
@@ -1333,6 +1334,7 @@ function appendEntry(idx, entry) {
 
 const CUT_BTN = '<button class="link-btn cut-btn" title="End this phrase now and send it to the recognizer, without waiting for the pause">Cut</button>';
 function renderGhost() {
+  renderNoteBar();
   const g = $('#ghost'); if (!g) return;
   const r = st.recorder;
   if (!isLive() || !r.active) { g.innerHTML = ''; return; }
@@ -1379,6 +1381,150 @@ function jumpToTime(ts) {
   row.classList.add('flash');
   setTimeout(() => row.classList.remove('flash'), 1400);
 }
+
+// ── My notes: the user's own comments at a moment of the session ─────────
+// Kept apart from the transcript (sessions/<sid>/comments.json): Summary, facts and the
+// Beautify model don't see them; Beautify puts them into the document as callouts.
+const sessionNotes = () => (st.session && st.session.comments) || [];
+const commentsUrl = () => sessUrl() + '/comments';
+
+function noteRowHtml(c) {
+  return `<div class="row note-row" data-time="${esc(c.time || '')}" data-cid="${esc(c.id)}"><span class="t">${esc(c.time || '')}</span><div class="body">
+    <div class="unote"><div class="unote-k">✍ My note <span>· not said in the meeting</span></div>
+    ${c.quote ? `<div class="unote-q">${esc(c.quote)}</div>` : ''}<div class="unote-text" title="Click to edit">${esc(c.text)}</div></div></div>
+    <span class="row-tools"><button class="note-btn" data-note-edit title="Edit the note">${ICON.edit}</button><button class="note-btn del" data-note-del title="Delete the note">${ICON.trash}</button></span></div>`;
+}
+
+// Put the note rows in place again (after an add / edit / delete here or in another window),
+// leaving a row that is being edited alone.
+function syncNoteRows() {
+  const box = $('#transcript');
+  if (!st.session || box.querySelector('.empty')) { renderTranscript(); return; }
+  const editing = box.querySelector('.note-row.editing');
+  const keep = editing && editing.dataset.cid;
+  $$('#transcript .note-row').forEach(r => { if (r !== editing) r.remove(); });
+  for (const c of sessionNotes()) {
+    if (c.id === keep) continue;
+    const t = c.time || '~';
+    const later = $$('#transcript .row[data-time]').find(r => !r.classList.contains('note-row') && (r.dataset.time || '~') > t);
+    const tmp = document.createElement('div'); tmp.innerHTML = noteRowHtml(c);
+    box.insertBefore(tmp.firstElementChild, later || $('#pipeline'));
+  }
+}
+function setNotes(list) {
+  if (!st.session) return;
+  st.session.comments = list || [];
+  syncNoteRows();
+}
+
+async function addNote(text, time, quote = '') {
+  const d = await api('POST', commentsUrl(), { text, time: time || '', quote });
+  setNotes(d.comments);
+}
+
+function editNote(row) {
+  if (row.classList.contains('editing')) return;
+  const c = sessionNotes().find(x => x.id === row.dataset.cid);
+  if (!c) return;
+  row.classList.add('editing');
+  const box = row.querySelector('.unote-text');
+  box.outerHTML = `<textarea class="unote-edit">${esc(c.text)}</textarea><div class="unote-hint"><kbd>↵</kbd> save · <kbd>⇧</kbd><kbd>↵</kbd> new line · <kbd>esc</kbd> cancel · empty = delete</div>`;
+  const ta = row.querySelector('textarea');
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  let done = false;
+  const finish = async save => {
+    if (done) return; done = true;
+    row.classList.remove('editing');
+    const text = ta.value.trim();
+    if (!save || text === c.text) { syncNoteRows(); return; }
+    try {
+      const d = await api('PUT', `${commentsUrl()}/${encodeURIComponent(c.id)}`, { text });
+      setNotes(d.comments);
+      if (!text) noteDeletedToast(c);
+    } catch (e) { fail(e); syncNoteRows(); }
+  };
+  ta.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); finish(true); }
+  });
+  ta.addEventListener('blur', () => finish(true));
+}
+
+function noteDeletedToast(c) {
+  const proj = st.project, sid = st.sid;
+  toast('Note deleted', 'ok', 6000, { label: 'Undo', fn: async () => {
+    try {
+      const d = await api('POST', sessUrl(proj, sid) + '/comments', { text: c.text, time: c.time, quote: c.quote });
+      if (st.project === proj && st.sid === sid) setNotes(d.comments);
+    } catch (e) { fail(e); }
+  } });
+}
+async function deleteNote(cid) {
+  const c = sessionNotes().find(x => x.id === cid);
+  if (!c) return;
+  try {
+    const d = await api('DELETE', `${commentsUrl()}/${encodeURIComponent(cid)}`);
+    setNotes(d.comments);
+    noteDeletedToast(c);
+  } catch (e) { fail(e); }
+}
+$('#transcript').addEventListener('click', e => {
+  const row = e.target.closest('.note-row');
+  if (!row) return;
+  if (e.target.closest('[data-note-del]')) { deleteNote(row.dataset.cid); return; }
+  if (e.target.closest('[data-note-edit]') || (e.target.closest('.unote-text') && !String(getSelection())))
+    editNote(row);
+});
+
+// Live: "now" on the transcript's clock - the player's position for a video watched in real
+// time, the last line for a file read in the background, the wall clock otherwise.
+function liveNow() {
+  const r = st.recorder, pad = n => String(Math.floor(n)).padStart(2, '0');
+  const v = $('#mVideo');
+  if (r.source === 'video-rt' && v && v.currentSrc) {
+    const t = v.currentTime; return `${pad(t / 3600)}:${pad(t / 60 % 60)}:${pad(t % 60)}`;
+  }
+  if (isFileKind(r.source)) {
+    const es = (st.session && st.session.entries) || [];
+    return es.length ? es[es.length - 1].time : '';
+  }
+  const d = new Date();
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+let noteAt = '';      // when the note was started: what it is about was said then
+function renderNoteBar() {
+  const on = isLive() && st.recorder.active && st.recorder.sid === st.sid
+    && ['listening', 'stopping', 'finalizing'].includes(st.recorder.state);
+  const bar = $('#noteBar');
+  if (bar.classList.contains('hidden') === !on) return;
+  bar.classList.toggle('hidden', !on);
+  $('#tab-live').classList.toggle('has-note-bar', on);
+}
+$('#noteInput').addEventListener('input', e => {
+  const t = e.target;
+  t.style.height = 'auto'; t.style.height = Math.min(120, t.scrollHeight) + 'px';
+  if (t.value.trim() && !noteAt) noteAt = liveNow();
+  if (!t.value.trim()) noteAt = '';
+  const at = $('#noteAt');
+  at.textContent = noteAt ? `at ${noteAt}` : '';
+  at.classList.toggle('hidden', !noteAt);
+});
+$('#noteInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#noteBar').requestSubmit(); }
+  if (e.key === 'Escape') { e.target.value = ''; e.target.dispatchEvent(new Event('input')); e.target.blur(); }
+});
+$('#noteBar').addEventListener('submit', async e => {
+  e.preventDefault();
+  const inp = $('#noteInput'), text = inp.value.trim();
+  if (!text || !st.sid) return;
+  const btn = $('#noteSend'); btn.disabled = true;
+  try {
+    await addNote(text, noteAt || liveNow());
+    inp.value = ''; inp.dispatchEvent(new Event('input'));
+    if (st.follow) { const b = $('#transcript'); b.scrollTop = b.scrollHeight; }
+  } catch (err) { fail(err); }
+  btn.disabled = false;
+});
 
 // ── Screenshots ────────────────────────────────────────────────────────────
 function shotStages(s) {
@@ -2777,6 +2923,9 @@ async function handle(m) {
     case 'visibility':
       if (m.project === st.project && m.sid === st.sid) { applyVis(m.visibility); refreshVisDom(); }
       break;
+    case 'comments':
+      if (m.project === st.project && m.sid === st.sid) setNotes(m.comments);
+      break;
     case 'offer_beautify': offerBeautify(m.project, m.sid); break;
     case 'frame_stats':
       st.recorder.frame_stats = m;
@@ -3197,6 +3346,9 @@ function selectionInfo(win, root) {
   if (!text || text.length > 400) return null;
   const range = sel.getRangeAt(0);
   if (root && !root.contains(range.commonAncestorContainer)) return null;
+  // not on a note of the user's own (in the transcript, or as a callout in the document)
+  const anc = range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement;
+  if (anc && anc.closest('.note-row, .ushi-note')) return null;
   return { text, rect: range.getBoundingClientRect(), time: selectionTime(range) };
 }
 
@@ -3218,17 +3370,23 @@ let fixMode = 'fix';
 function openFixPop(info, offset = { x: 0, y: 0 }) {
   if (!st.project) return;
   const pop = $('#fixPop');
-  const who = fixMode === 'who';
+  if (fixMode === 'note' && !st.sid) fixMode = 'fix';
+  const who = fixMode === 'who', note = fixMode === 'note';
   const names = [...new Set([...(st.external.speakers || []),
     ...((st.voices && st.voices.people) || []).filter(p => p.kind === 'named').map(p => p.name)])];
   const lineVoice = st.voices && info.time && st.session && st.session.entries.some(x => x.time === info.time && x.speaker_n != null);
   pop.innerHTML = `
-    <div class="pop-title">${who ? 'Who said it' : 'Correct the transcript'}</div>
-    <div class="seg" id="fixMode"><button data-m="fix" class="${who ? '' : 'on'}">Fix text</button><button data-m="who" class="${who ? 'on' : ''}">Who said it</button></div>
-    <div class="pop-sub" style="margin-bottom:4px">${who
+    <div class="pop-title">${note ? 'Comment' : who ? 'Who said it' : 'Correct the transcript'}</div>
+    <div class="seg" id="fixMode"><button data-m="fix" class="${fixMode === 'fix' ? 'on' : ''}">Fix text</button><button data-m="who" class="${who ? 'on' : ''}">Who said it</button><button data-m="note" class="${note ? 'on' : ''}"${st.sid ? '' : ' disabled'}>Comment</button></div>
+    <div class="pop-sub" style="margin-bottom:4px">${note
+      ? 'Your own note on this moment, not part of the meeting. Shown in the transcript, and put into the Beautified document here as a callout. Summary and facts don\'t use it.'
+      : who
       ? 'Saved to Notes as <code>"quote" &lt;-- Name</code>, so Beautify attributes this line (and that voice) to the person.'
       : 'Saved to Notes as a rule, so Beautify and Ask apply it everywhere, and live recognition uses it as a hint.'}</div>
-    ${who ? `
+    ${note ? `
+    <label>On${info.time ? ` · ${esc(info.time)}` : ''}</label><div class="orig quote">${esc(info.text)}</div>
+    <label for="fixNote">Your note</label><textarea class="field" id="fixNote" rows="3" placeholder="What you want to add or remember here"></textarea>
+    <div class="row-btns"><span class="kb"><kbd>↵</kbd> save · <kbd>⇧</kbd><kbd>↵</kbd> new line</span><button class="ghost-btn small" id="fixCancel">Cancel</button><button class="primary-btn" id="fixSave" style="height:28px;font-size:12.5px">Add comment</button></div>` : who ? `
     <label>Quote${info.time ? ` · ${esc(info.time)}` : ''}</label><div class="orig quote">${esc(info.text)}</div>
     <label for="fixWho">Said by</label><input class="field" id="fixWho" list="fixWhoList" placeholder="e.g. Jane Doe" autocomplete="off">
     <datalist id="fixWhoList">${names.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
@@ -3250,10 +3408,18 @@ function openFixPop(info, offset = { x: 0, y: 0 }) {
     const b = e.target.closest('[data-m]');
     if (b && b.dataset.m !== fixMode) { fixMode = b.dataset.m; openFixPop(info, offset); }
   };
-  const field = who ? $('#fixWho') : $('#fixTo');
+  const field = note ? $('#fixNote') : who ? $('#fixWho') : $('#fixTo');
   field.focus(); field.select();
   const save = async () => {
     try {
+      if (note) {
+        const text = field.value.trim();
+        if (!text) { field.focus(); return; }
+        await addNote(text, info.time || '', info.text);
+        closeFixPop();
+        toast(info.time ? `Comment added at ${info.time}` : 'Comment added', 'ok');
+        return;
+      }
       if (who) {
         const speaker = field.value.replace(/\s+/g, ' ').trim();
         if (!speaker) { field.focus(); return; }
