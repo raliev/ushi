@@ -85,6 +85,8 @@ fi
 SUFFIX=""
 [[ "$MODELS" != all ]] && SUFFIX="-$MODELS-models"
 rm -rf "dist/$OUTDIR" 2>/dev/null || { sleep 3; rm -rf "dist/$OUTDIR"; }   # Spotlight may still be scanning the last build
-npx electron-builder --mac dmg "--$ARCH" -c.mac.target=dmg --publish never "${EXTRA[@]}" \
+# USE_HARD_LINKS: python, models and sources are hard-linked from build/ into the app instead of
+# being copied (4+ GB); build/app-python and build/models are recreated by every build
+USE_HARD_LINKS=true npx electron-builder --mac dmg "--$ARCH" -c.mac.target=dmg --publish never ${EXTRA[@]+"${EXTRA[@]}"} \
   "-c.dmg.artifactName=\${productName}-\${version}-\${arch}$SUFFIX.\${ext}"
 ls -lh dist/*.dmg
