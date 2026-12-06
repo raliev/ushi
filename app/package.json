@@ -44,6 +44,7 @@
     "asar": true,
     "afterPack": "build/after-pack.js",
     "mac": {
+      "sign": "build/sign-mac.js",
       "target": [
         {
           "target": "dmg",
@@ -68,6 +69,7 @@
     },
     "dmg": {
       "format": "ULFO",
+      "writeUpdateInfo": false,
       "title": "ushi",
       "contents": [
         {
