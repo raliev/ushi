@@ -55,8 +55,8 @@ function renderNav() {
       <span class="p-help">${esc(p.help)}</span></button>`;
   const t = st.prompts.filter(p => p.scope === 't'), f = st.prompts.filter(p => p.scope === 'p');
   $('#nav').innerHTML = (t.length ? `<div class="p-group">Beautify · transcript <b data-no-i18n>${esc(project)}</b></div>${t.map(item).join('')}` : '')
-    + (f.length ? `<div class="p-group">Facts &amp; summary · project <b data-no-i18n>${esc(st.folderName)}</b></div>${f.map(item).join('')}` : '')
-    + `<div class="p-nav-foot">Beautify prompts apply to this transcript only (its <code>prompts/beautify/</code> folder); Facts and Summary prompts to every transcript of the project (<code>ushi/prompts/</code>).
+    + (f.length ? `<div class="p-group">Facts, summary &amp; key frames · project <b data-no-i18n>${esc(st.folderName)}</b></div>${f.map(item).join('')}` : '')
+    + `<div class="p-nav-foot">Beautify prompts apply to this transcript only (its <code>prompts/beautify/</code> folder); Facts, Summary and Key frames prompts to every transcript of the project (<code>ushi/prompts/</code>).
        Marked <span class="p-tag">own</span>: changed from the built-in one.</div>`;
 }
 

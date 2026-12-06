@@ -29,6 +29,7 @@ const st = {
   notes: { text: '', dirty: false, path: '' },
   external: { files: [], speakers: [] },
   frames: { scenes: [], selection: null, stats: null, busy: false },
+  post: { info: null },     // Process: GET …/post of the session (what is left, the last job)
   voices: null,           // the session's speakers by voice (GET …/speakers), null = none
   voicesBusy: '',
   vis: { lines: new Set(), shots: new Set(), frames: new Set() },   // hidden items (left out of Beautify)
@@ -217,6 +218,7 @@ document.addEventListener('keydown', e => {
 function openModal(html, onMount, wide = false) {
   $('#modalBody').innerHTML = html;
   $('#modalBody').classList.toggle('wide', !!wide);
+  $('#modalBody').classList.toggle('huge', wide === 'huge');
   $('#modal').classList.remove('hidden');
   if (onMount) onMount($('#modalBody'));
 }
@@ -342,12 +344,13 @@ async function reloadSession() {
 function renderProjectMenu() {
   const m = $('#projectMenu');
   m.innerHTML = `<a class="mi" href="/manage${st.folder ? `?folder=${encodeURIComponent(st.folder)}` : ''}"><span class="tick">${ICON.edit}</span><span class="mi-main"><div class="mi-title">Manage…</div></span><span class="mi-right">rename, delete</span></a><div class="sep"></div>`
+    + '<button class="mi" data-new="1"><span class="tick">+</span><span class="mi-main"><div class="mi-title">New transcript…</div></span></button><div class="sep"></div>'
     + '<div class="group">Transcripts</div>' + (st.projects.length ? '' : '<div class="mi"><span class="mi-main"><div class="mi-sub">No transcripts in this project yet</div></span></div>') + st.projects.map(p => `
     <button class="mi ${p.name === st.project ? 'on' : ''}" data-p="${esc(p.name)}">
       <span class="tick">${p.name === st.project ? '✓' : ''}</span>
       <span class="mi-main"><div class="mi-title">${esc(p.name)}</div></span>
       <span class="mi-right">${p.sessions} session${p.sessions === 1 ? '' : 's'}</span>
-    </button>`).join('') + '<div class="sep"></div><button class="mi" data-new="1"><span class="tick">+</span><span class="mi-main"><div class="mi-title">New transcript…</div></span></button>';
+    </button>`).join('');
   $('#projectName').textContent = st.project || 'Choose…';
 }
 $('#projectMenu').addEventListener('click', e => {
@@ -1659,7 +1662,7 @@ const fmtSceneDur = s => s >= 60 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}
 function resetFrames() { st.frames = { scenes: [], selection: null, stats: null, busy: false }; }
 
 async function loadFrames() {
-  if (!st.project || !st.sid) { resetFrames(); renderFrames(); return; }
+  if (!st.project || !st.sid) { resetFrames(); renderFrames(); loadPost(); return; }
   const project = st.project;
   const sid = st.sid;
   try {
@@ -1669,6 +1672,7 @@ async function loadFrames() {
   } catch (_) { st.frames.scenes = []; st.frames.selection = null; }
   st.frames.stats = isLive() ? st.recorder.frame_stats || null : null;
   renderFrames();
+  loadPost();
   if (st.frames.scenes.length) renderTranscript();   // frames sit in the transcript at their time
 }
 
@@ -1734,14 +1738,17 @@ function renderFramesBar() {
       ${st.recorder.state === 'listening' ? `<button class="ghost-btn small" id="fbAuto">${on ? 'Stop' : 'Start'} auto frames</button>` : ''}`;
   } else if (n) {
     const lastN = (st.frames.selection && st.frames.selection.n) || 10;
-    html = `<div class="fb-stats" title="Visible frames go to Beautify as screenshots, at their place in the transcript"><b>${used}</b> of ${n} frames go to Beautify</div>
-      <div class="fb-actions"><label class="fb-n">Best <input class="field num" id="fbN" type="number" min="1" max="100" value="${lastN}"></label>
+    const pf = st.post && st.post.info && st.post.info.frames;
+    const many = pf && pf.many && used > pf.limit;
+    html = `<div class="fb-stats" title="Visible frames go to Beautify as screenshots, at their place in the transcript"><b>${used}</b> of ${n} frames go to Beautify${many ? ` <span class="fb-warn" title="More than a reader needs for ${Math.round(pf.minutes)} min (about ${pf.limit}): choose the key frames">· too many</span>` : ''}</div>
+      <div class="fb-actions"><button class="ghost-btn small${many ? ' warn' : ''}" id="fbKey" title="See every frame, pick the ones to keep by hand, or let the app suggest them (similar ones grouped, or a vision model)">Key frames…</button><label class="fb-n">Best <input class="field num" id="fbN" type="number" min="1" max="100" value="${lastN}"></label>
       <button class="ghost-btn small" id="fbPick" ${st.frames.busy ? 'disabled' : ''} title="Keep the N frames with the most said about them (pointing phrases, time on screen) and hide the rest. The eye brings any frame back.">${ICON.sparkle}Pick</button></div>`;
   }
   bar.innerHTML = html;
   bar.classList.toggle('hidden', !html);
   const a = $('#fbAuto'); if (a) a.onclick = toggleAutoFrames;
   const p = $('#fbPick'); if (p) p.onclick = pickFrames;
+  const k = $('#fbKey'); if (k) k.onclick = () => openFramePicker(st.project, st.sid);
 }
 
 function frameCardHtml(g) {
@@ -1816,6 +1823,210 @@ function openFrameLightbox(id) {
   $('#lbClose').onclick = closeLightbox;
   $('#lbJump').onclick = () => { closeLightbox(); jumpToTime(hms(s.wall_start)); };
   lb.onclick = e => { if (e.target === lb || e.target.classList.contains('lb-img')) closeLightbox(); };
+}
+
+
+// ── Process: key frames, the text on them, speakers (postprocess.py) ──────
+// The recognizer stops after the text; the rest of the work on a session runs here, whole or a
+// step at a time (Process menu). After a recording the app asks first (offerPost): with too many
+// auto frames it is worth picking the key frames before their text is read.
+const POST_LABEL = { select: 'Key frames', ocr: 'Text on frames', speakers: 'Speakers' };
+
+async function loadPost() {
+  if (!st.project || !st.sid || isLive()) { st.post = { info: null }; renderPost(); return; }
+  const project = st.project, sid = st.sid;
+  try {
+    const d = await api('GET', sessUrl() + '/post');
+    if (sid !== st.sid || project !== st.project) return;
+    st.post = { info: d };
+  } catch (_) { st.post = { info: null }; }
+  renderPost();
+  renderFramesBar();
+}
+
+function renderPost() {
+  const el = $('#postCtl'); if (!el) return;
+  const info = st.post && st.post.info;
+  if (!info || !st.session || isLive() || !Object.values(info.can).some(Boolean)) { el.innerHTML = ''; return; }
+  const job = info.job;
+  if (job && job.status === 'running') {
+    el.innerHTML = `<div class="b-status"><span class="s1">Processing · ${esc(job.steps.map(x => POST_LABEL[x]).join(', '))}${job.beautify ? ' → Beautify' : ''}</span>
+      <span class="s2">${esc(job.detail || '')}</span></div>
+      <button class="ghost-btn small post-btn" disabled><span class="spinner tiny"></span>${job.progress != null ? `${job.progress}%` : ''}</button>
+      <button class="cancel-x" id="pCancel" title="Stop processing">${ICON.x}</button>`;
+    $('#pCancel').onclick = () => api('POST', sessUrl() + '/post/stop').catch(fail);
+    return;
+  }
+  const failed = job && job.status === 'error';
+  const pending = info.pending.length;
+  el.innerHTML = `${failed ? `<div class="b-status failed" title="${esc(job.error || '')}"><span class="s1">⚠ Processing failed</span><span class="s2">${esc((job.error || '').slice(0, 80))}</span></div>` : ''}
+    <button class="ghost-btn small post-btn${pending ? ' pending' : ''}" id="pMenu" title="${pending ? `Not done yet: ${esc(info.pending.map(x => POST_LABEL[x]).join(', '))}` : 'Key frames, the text on them, speakers: run again, whole or one step'}">${pending ? '<span class="tab-dot"></span>' : ''}Process${ICON.chev}</button>`;
+  $('#pMenu').onclick = e => openPostMenu(e.currentTarget);
+}
+
+function postWhen(info, step) {
+  const t = info.done && info.done[step];
+  return t ? `done ${relTime(t * 1000)}` : info.pending.includes(step) ? 'not done yet' : '';
+}
+
+function openPostMenu(anchor) {
+  const info = st.post.info; if (!info) return;
+  const f = info.frames;
+  const item = (attrs, title, sub, ok = true) => `<button class="mi" ${attrs} ${ok ? '' : 'disabled style="opacity:.5"'}><span class="mi-main"><div class="mi-title">${title}</div><div class="mi-sub">${sub}</div></span></button>`;
+  const m = $('#postMenu');
+  m.innerHTML = item('data-all="1"', 'Process…', 'Text on the kept frames and speakers, then Beautify if you like')
+    + '<div class="sep"></div>'
+    + item('data-pick="1"', 'Choose key frames…', f.count ? `${f.visible} of ${f.count} frames kept${f.many ? ` · too many for ${Math.round(f.minutes)} min (about ${f.limit})` : ''}` : esc(info.why.select), info.can.select)
+    + item('data-run="ocr"', 'Text on frames', info.can.ocr ? `Read the text on the kept frames that have none yet (OCR) · ${postWhen(info, 'ocr') || 'for Beautify'}` : esc(info.why.ocr), info.can.ocr)
+    + item('data-run="speakers"', 'Speakers', info.can.speakers ? `Who speaks when, names by voice; rebuilds the lines from the recognition · ${postWhen(info, 'speakers') || 'run again'}` : esc(info.why.speakers), info.can.speakers)
+    + `<div class="sep"></div>${item('data-log="1"', 'Log of the last run', 'What the processing printed', !!info.job)}
+    ${item('data-prompt="1"', 'Edit the key frames prompt…', 'What the vision model is asked (project prompts)')}`;
+  m.onclick = e => {
+    const b = e.target.closest('.mi'); if (!b || b.disabled) return;
+    closeMenus();
+    if (b.dataset.all) return offerPost(st.project, st.sid, info, true);
+    if (b.dataset.pick) return openFramePicker(st.project, st.sid);
+    if (b.dataset.log) return showPostLog();
+    if (b.dataset.prompt) return window.open(`/prompts?folder=${encodeURIComponent(st.folder)}&prompt=frame_pick`, 'ushi-prompts');
+    if (b.dataset.run) runPost(st.project, st.sid, [b.dataset.run], false);
+  };
+  openMenu(m, anchor, 'right');
+}
+
+async function runPost(project, sid, steps, beautify) {
+  try {
+    const job = await api('POST', sessUrl(project, sid) + '/post', { steps, beautify });
+    onPostJob(job);
+  } catch (e) { fail(e); }
+}
+
+function onPostJob(job) {
+  if (job.project !== st.project || job.sid !== st.sid) {
+    if (job.status === 'done') toast(`Processed ${job.project} · ${sidLabel(job.sid)}`, 'ok');
+    else if (job.status === 'error') toast(`Processing ${job.project} · ${sidLabel(job.sid)} failed: ${job.error}`, 'error', 12000);
+    return;
+  }
+  if (st.post && st.post.info) st.post.info.job = job;
+  renderPost();
+  if (job.status !== 'running') {
+    if (job.status === 'error') toast(`Processing failed: ${job.error}`, 'error', 12000);
+    else if (job.status === 'done') toast(`Processed: ${job.steps.map(x => `${POST_LABEL[x]} · ${(job.lines || {})[x] || 'done'}`).join('; ')}`, 'ok', 7000);
+    loadPost();
+    loadFrames();
+  }
+}
+
+async function showPostLog() {
+  try {
+    const d = await api('GET', sessUrl() + '/post/log');
+    openModal(`<div class="modal-head"><h2>Processing log</h2></div><div class="modal-body"><pre class="post-log">${esc(d.log.join('\n') || '(empty)')}</pre></div>
+      <div class="modal-foot"><button class="ghost-btn" data-close>Close</button></div>`, root => { $('[data-close]', root).onclick = closeModal; }, true);
+  } catch (e) { fail(e); }
+}
+
+// After a recording (offer_post), or Process… in the menu: what is left, and whether Beautify follows.
+function offerPost(project, sid, post, manual = false) {
+  if (st.jobs[key(project, sid)] && st.jobs[key(project, sid)].status === 'running') return;
+  const f = post.frames;
+  const steps = ['ocr', 'speakers'].filter(x => post.can[x]);
+  if (!steps.length) { toast(Object.values(post.why).filter(Boolean)[0] || 'Nothing to process', 'info'); return; }
+  const many = f.many && f.visible > f.limit;
+  const items = [];
+  if (post.can.ocr) items.push(`<li><b>Text on frames</b>: ${f.visible} of ${f.count} auto frame${f.count === 1 ? '' : 's'} kept; their text is read (OCR) to spell names and terms right. About 5 s a frame.</li>`);
+  if (post.can.speakers) items.push(`<li><b>Speakers</b>: who speaks when, and their names from the voice bank.</li>`);
+  const canAi = !!(st.ai && st.ai.ready);
+  openModal(`<div class="modal-head"><h2>${manual ? 'Process the session' : 'Recognition finished'}</h2>
+      <p>${manual ? '' : `The text of <b>${esc(sidLabel(sid))}</b> is ready. `}Next comes the work that takes a few minutes:</p></div>
+    <div class="modal-body"><ul class="post-list">${items.join('')}</ul>
+      ${f.count ? `<div class="post-frames${many ? ' many' : ''}"><span>${many
+        ? `<b>${f.visible} frames</b> for ${Math.round(f.minutes)} min: more than a reader needs (about ${f.limit}). Choose the key frames first: only they are read and go into the document.`
+        : `${f.visible === f.count ? 'All' : `${f.visible} of`} ${f.count} frames go into the document.`}</span>
+        <button class="${many ? 'primary-btn' : 'ghost-btn'} small" id="opPick">Choose key frames…</button></div>` : ''}</div>
+    <div class="modal-foot"><button class="ghost-btn" data-close>Not now</button><div class="spacer"></div>
+      <button class="ghost-btn" id="opOnly">Process only</button>
+      <button class="primary-btn" id="opAll" ${canAi ? '' : `disabled title="${esc((st.ai && st.ai.problem) || 'AI is not set up')}"`}>${ICON.sparkle}Process + Beautify</button></div>`,
+  root => {
+    $('[data-close]', root).onclick = closeModal;
+    const pick = $('#opPick', root);
+    if (pick) pick.onclick = () => openFramePicker(project, sid, async () => {
+      try { offerPost(project, sid, await api('GET', sessUrl(project, sid) + '/post'), manual); } catch (e) { fail(e); }
+    });
+    $('#opOnly', root).onclick = () => { closeModal(); runPost(project, sid, steps, false); };
+    $('#opAll', root).onclick = () => { closeModal(); runPost(project, sid, steps, true); };
+  });
+}
+
+// ── Key frames: every frame in a grid; click keeps / drops one ───────────
+async function openFramePicker(project, sid, then) {
+  let d;
+  try { d = await api('GET', sessUrl(project, sid) + '/frames/pick'); } catch (e) { fail(e); return; }
+  if (!d.frames.length) { toast('No auto frames in this session'); return; }
+  const kp = { sel: new Set(d.frames.filter(f => !f.hidden).map(f => f.id)), note: '', busy: '' };
+  const v = d.vision;
+  const tile = f => `<button class="kp-tile${kp.sel.has(f.id) ? ' on' : ''}" data-id="${f.id}" title="#${f.no} · ${esc(f.time)} — click to ${kp.sel.has(f.id) ? 'drop' : 'keep'}">
+      <img src="${esc(f.url)}" loading="lazy" alt=""><span class="kp-no">${f.no}</span><span class="kp-time">${esc(f.time)}</span>
+      <span class="kp-check">${ICON.check}</span><a class="kp-zoom" href="${esc(f.url)}" target="_blank" rel="noopener" title="Open full size">⤢</a></button>`;
+  const counts = () => {
+    $('#kpCount').innerHTML = `<b>${kp.sel.size}</b> of ${d.frames.length} kept${d.summary.many ? ` · for ${Math.round(d.summary.minutes)} min, about ${d.summary.limit} is plenty` : ''}`;
+    $('#kpSave').textContent = `Keep ${kp.sel.size} frame${kp.sel.size === 1 ? '' : 's'}`;
+    $('#kpNote').innerHTML = kp.busy ? `<span class="spinner tiny"></span> ${esc(kp.busy)}` : kp.note;
+    $('#kpNote').classList.toggle('hidden', !kp.busy && !kp.note);
+    $$('.kp-tools button', $('#modalBody')).forEach(b => { b.disabled = !!kp.busy || (b.id === 'kpLlm' && !!v.problem); });
+  };
+  const paint = () => { $$('.kp-tile').forEach(t => { const on = kp.sel.has(+t.dataset.id); t.classList.toggle('on', on); }); counts(); };
+  const suggest = async method => {
+    kp.busy = method === 'llm' ? `Asking ${v.model} about ${d.frames.length} frames (half a minute or so)…` : 'Comparing the frames…';
+    kp.note = ''; counts();
+    try {
+      const r = await api('POST', sessUrl(project, sid) + '/frames/suggest', { method });
+      kp.sel = new Set(r.keep);
+      const nos = ids => ids.map(id => (d.frames.find(f => f.id === id) || {}).no).filter(Boolean);
+      kp.note = method === 'llm'
+        ? `<b>${esc(r.model)}</b> suggests dropping ${r.remove.length}: <span class="mono">${r.remove.join(', ') || '-'}</span>. Click to adjust, then keep.`
+        : `${r.groups.length} group${r.groups.length === 1 ? '' : 's'} of similar frames → the ${method === 'similar-richest' ? 'richest' : 'last'} of each kept${r.blank.length ? `; ${r.blank.length} empty dropped (${nos(r.blank).join(', ')})` : ''}. Click to adjust, then keep.`;
+    } catch (e) { kp.note = `<span class="b-bad">${esc(e.message)}</span>`; }
+    kp.busy = '';
+    paint();
+  };
+  openModal(`<div class="modal-head"><h2>Key frames</h2>
+      <p>Click a frame to keep or drop it. Kept frames are read (OCR) and go into the document at their time; dropped ones are only hidden (the eye in Frames brings any back).</p></div>
+    <div class="kp-tools"><span class="kp-count" id="kpCount"></span><div class="spacer"></div>
+      <button class="ghost-btn small" id="kpAll">Select all</button><button class="ghost-btn small" id="kpNone">Clear all</button>
+      <span class="kp-sep"></span>
+      <button class="ghost-btn small" id="kpLatest" title="Group frames that show the same thing (a slide built up step by step, the same page again) and keep the last, most complete one of each">Similar → keep last</button>
+      <button class="ghost-btn small" id="kpRichest" title="Group frames that show the same thing and keep the one with the most on it (text, detail)">Similar → keep richest</button>
+      <button class="ghost-btn small" id="kpLlm" title="${v.problem ? esc(v.problem) : `${esc(v.provider)} · ${esc(v.model)} looks at all frames (numbered contact sheets) and names the repeats`}">${ICON.sparkle}Ask vision AI</button>
+      <a class="kp-prompt" href="/prompts?folder=${encodeURIComponent(d.folder)}&prompt=frame_pick" target="ushi-prompts" title="Edit what the vision model is asked">prompt</a></div>
+    <div class="kp-note hidden" id="kpNote"></div>
+    <div class="kp-grid" id="kpGrid"><div class="kp-grid-in">${d.frames.map(tile).join('')}</div></div>
+    <div class="modal-foot"><span class="kp-ai">${v.model ? `Vision AI: ${esc(v.provider)} · ${esc(v.model)}` : 'No vision AI: add a key in Settings › Screen descriptions'}</span><div class="spacer"></div>
+      <button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="kpSave"></button></div>`,
+  root => {
+    $('[data-close]', root).onclick = () => { closeModal(); if (then) then(); };
+    $('#kpGrid', root).onclick = e => {
+      if (e.target.closest('.kp-zoom')) return;
+      const t = e.target.closest('.kp-tile'); if (!t) return;
+      const id = +t.dataset.id;
+      if (kp.sel.has(id)) kp.sel.delete(id); else kp.sel.add(id);
+      paint();
+    };
+    $('#kpAll', root).onclick = () => { kp.sel = new Set(d.frames.map(f => f.id)); paint(); };
+    $('#kpNone', root).onclick = () => { kp.sel.clear(); paint(); };
+    $('#kpLatest', root).onclick = () => suggest('similar-latest');
+    $('#kpRichest', root).onclick = () => suggest('similar-richest');
+    $('#kpLlm', root).onclick = () => suggest('llm');
+    $('#kpSave', root).onclick = async () => {
+      try {
+        const vis = await api('PUT', sessUrl(project, sid) + '/frames/keep', { keep: [...kp.sel] });
+        if (project === st.project && sid === st.sid) { applyVis(vis); refreshVisDom(); renderFrames(); }
+        toast(`${kp.sel.size} key frame${kp.sel.size === 1 ? '' : 's'} kept`, 'ok');
+        closeModal();
+        if (project === st.project && sid === st.sid) loadPost();
+        if (then) then();
+      } catch (e) { fail(e); }
+    };
+    counts();
+  }, 'huge');
 }
 
 // ── Beautify ───────────────────────────────────────────────────────────────
@@ -2821,7 +3032,7 @@ function addLog(line) {
 }
 
 function renderAll() {
-  renderControl(); renderTranscript(); renderShots(); renderFrames(); renderBeautify(); renderDoc(); renderChat({ follow: false }); renderSessionMenu();
+  renderControl(); renderTranscript(); renderShots(); renderFrames(); renderPost(); renderBeautify(); renderDoc(); renderChat({ follow: false }); renderSessionMenu();
   renderWhoBar();
 }
 
@@ -2927,6 +3138,8 @@ async function handle(m) {
       if (m.project === st.project && m.sid === st.sid) setNotes(m.comments);
       break;
     case 'offer_beautify': offerBeautify(m.project, m.sid); break;
+    case 'offer_post': offerPost(m.project, m.sid, m.post); break;
+    case 'post': onPostJob(m); break;
     case 'frame_stats':
       st.recorder.frame_stats = m;
       if (m.project === st.project && m.sid === st.sid) { st.frames.stats = m; renderFramesBar(); }
@@ -3488,7 +3701,8 @@ $('#docFrame').addEventListener('load', () => {
     // a link from the Batch page: /?project=…&session=…
     const qs = new URLSearchParams(location.search);
     if (qs.get('session') && qs.get('project') === st.project) await selectSession(qs.get('session')).catch(() => {});
-    if (qs.has('project')) history.replaceState(null, '', '/');
+    if (qs.has('project') || qs.has('settings')) history.replaceState(null, '', '/');
+    if (qs.has('settings')) openSettings();     // "change it in Settings" links (Batch page)
     loadBatchCount();
   } catch (e) { fail(e); renderAll(); }
   loadCapture();

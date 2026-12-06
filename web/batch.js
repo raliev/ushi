@@ -70,6 +70,17 @@ async function parseText(text) {
 }
 
 // ── Add panel: step 1 (links) / step 2 (set up each video) ─────────────────
+const ENGINE_NAMES = { whisper: 'Whisper turbo', gigaam: 'GigaAM v3 (RU)', parakeet: 'Parakeet v3 (RU+EN)' };
+// What the Process stage does with a video's auto frames before reading their text (frame_pick.py)
+const FRAME_POLICIES = [
+  // [value, label, help, short label for a video's row]
+  ['off', 'No frames', 'Do not capture frames of this video', 'No frames'],
+  ['auto', 'Key frames if too many', 'Keep all frames, unless there are too many for the document (over ~1.5 a minute): then group similar ones and keep the last of each', 'Key if too many'],
+  ['all', 'All frames', 'Keep every frame that showed something new', 'All'],
+  ['similar-latest', 'Key frames: last of similar', 'Group frames that show the same thing (a slide built up step by step) and keep the last, most complete one', 'Similar → last'],
+  ['similar-richest', 'Key frames: richest of similar', 'Group frames that show the same thing and keep the one with the most on it', 'Similar → richest'],
+  ['llm', 'Key frames: vision AI', 'A vision model looks at all frames and names the repeats (prompt: Prompts → Key frames)', 'Vision AI'],
+];
 function renderAdd() {
   const el = $('#addPanel'), d = st.draft;
   if (!d) {
@@ -119,16 +130,29 @@ function renderAdd() {
     return;
   }
   const noFrames = r => r.audio_only || r.kind === 'transcript';
-  const allOn = k => d.every(r => r[k] || (k === 'auto_frames' && noFrames(r)));
+  const allOn = k => d.every(r => r[k]);
+  d.forEach(r => { if (!r.frames) r.frames = noFrames(r) || !r.auto_frames ? 'off' : 'auto'; });
+  const withFrames = d.filter(r => !noFrames(r));
+  const allFrames = withFrames.length && withFrames.every(r => r.frames === withFrames[0].frames) ? withFrames[0].frames : '';
+  const ai = st.ai || {};
+  if (!st.engine) st.engine = ai.engine || 'whisper';
+  const frameSel = (cur, attrs, short = false) => `<select class="field b-frames" ${attrs}>${cur === '' ? '<option value="" selected>Mixed</option>' : ''}${FRAME_POLICIES.map(([v, label, help, sh]) => `<option value="${v}" ${v === cur ? 'selected' : ''} title="${esc(help)}">${esc(short ? sh : label)}</option>`).join('')}</select>`;
   el.innerHTML = `
     <div class="b-step"><span class="b-num">2</span><h2>Set up ${d.length} video${d.length > 1 ? 's' : ''}</h2></div>
     <div class="b-folder"><span class="opt-label">Project</span>
       <select class="field" id="folderSel" title="The project folder the transcripts are created in">${folders.map(f => `<option value="${esc(f.id)}" ${f.id === st.folder ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select>
       <span class="b-help mono" title="Where the transcripts go">${esc((folders.find(f => f.id === st.folder) || {}).transcripts || '')}</span></div>
+    <div class="b-ai">
+      <div class="b-ai-row"><span class="opt-label">Recognition</span>
+        <select class="field" id="engineSel" title="The speech recognition engine for every video of this batch">${(ai.engines || Object.keys(ENGINE_NAMES)).map(e => `<option value="${e}" ${e === st.engine ? 'selected' : ''}>${esc(ENGINE_NAMES[e] || e)}</option>`).join('')}</select></div>
+      ${withFrames.length ? `<div class="b-ai-row"><span class="opt-label">Frames</span>${frameSel(allFrames, 'id="allFr" title="Auto frames of every video: what to keep"')}</div>` : ''}
+      <div class="b-ai-info">Speakers: <b>${esc(ai.speakers === 'off' ? 'off' : ai.speakers || 'auto')}</b> · Beautify: <b>${esc(ai.beautify || '?')}</b>${ai.beautify_problem ? ` <span class="b-bad">(${esc(ai.beautify_problem)})</span>` : ''}
+        · Key frames by vision AI: <b>${esc(ai.vision || 'none')}</b>${ai.vision_problem ? ' <span class="b-note">(no model that sees images: “vision AI” falls back to grouping similar frames)</span>' : ''}.
+        To change them, open <a href="/?settings=1" target="ushi-main">Settings</a> in the main window.</div>
+    </div>
     <p class="b-help">Each video gets its own transcript. Name it now: the video id is only a placeholder.</p>
     <div class="b-cfg-head">
       <span>Source / transcript</span>
-      <label class="switch" title="Auto frames for all"><input type="checkbox" id="allAf" ${allOn('auto_frames') ? 'checked' : ''}><span class="knob"></span>Frames</label>
       <label class="switch" title="Beautify for all"><input type="checkbox" id="allBf" ${allOn('beautify') ? 'checked' : ''}><span class="knob"></span>Beautify</label>
       <label class="switch" title="Extract facts for all: who said what, when and in what context"><input type="checkbox" id="allFx" ${allOn('facts') ? 'checked' : ''}><span class="knob"></span>Facts</label>
     </div>
@@ -138,8 +162,8 @@ function renderAdd() {
         <div class="b-cfg-main">
           <input class="field b-proj" value="${esc(r.project)}" placeholder="Transcript name" title="Transcript (folder) for this video: letters, digits, spaces, . _ -">
           <div class="b-cfg-url mono" title="${esc(r.url)}">${esc(srcLabel(r))}${existsNote(r.project)}</div>
+          ${noFrames(r) ? '' : `<div class="b-cfg-fr"><span>Frames</span>${frameSel(r.frames, 'data-fr title="Auto frames of this video: what to keep for the document"', true)}</div>`}
         </div>
-        <label class="switch" title="${r.kind === 'transcript' ? 'A transcript has no frames' : r.audio_only ? 'An audio file has no frames' : 'Auto frames: keep the frames of the video that show something new'}"><input type="checkbox" data-k="auto_frames" ${r.auto_frames ? 'checked' : ''} ${noFrames(r) ? 'disabled' : ''}><span class="knob"></span></label>
         <label class="switch" title="Beautify: build the annotated document when the transcript is ready"><input type="checkbox" data-k="beautify" ${r.beautify ? 'checked' : ''}><span class="knob"></span></label>
         <label class="switch" title="Extract facts after Beautify: who said what, when and in what context (Facts tab, project knowledge)"><input type="checkbox" data-k="facts" ${r.facts ? 'checked' : ''}><span class="knob"></span></label>
         <button class="icon-btn b-x" title="Leave this one out">✕</button>
@@ -151,10 +175,12 @@ function renderAdd() {
     const inp = $('.b-proj', row);
     inp.oninput = () => { r.project = inp.value.trim(); inp.classList.toggle('bad', !NAME_RE.test(r.project) || r.project.startsWith('.')); };
     row.querySelectorAll('input[data-k]').forEach(c => { c.onchange = () => { r[c.dataset.k] = c.checked; }; });
+    const fr = $('select[data-fr]', row); if (fr) fr.onchange = () => { r.frames = fr.value; r.auto_frames = fr.value !== 'off'; renderAdd(); };
     $('.b-x', row).onclick = () => { d.splice(+row.dataset.i, 1); if (!d.length) st.draft = null; renderAdd(); };
   });
   $('#folderSel').onchange = e => { st.folder = e.target.value; renderAdd(); };
-  $('#allAf').onchange = e => { d.forEach(r => { r.auto_frames = e.target.checked && !noFrames(r); }); renderAdd(); };
+  const af = $('#allFr'); if (af) af.onchange = () => { if (!af.value) return; withFrames.forEach(r => { r.frames = af.value; r.auto_frames = af.value !== 'off'; }); renderAdd(); };
+  $('#engineSel').onchange = e => { st.engine = e.target.value; };
   $('#allFx').onchange = e => { d.forEach(r => { r.facts = e.target.checked; }); renderAdd(); };
   $('#allBf').onchange = e => { d.forEach(r => { r.beautify = e.target.checked; }); renderAdd(); };
   $('#backBtn').onclick = () => { st.draft = null; renderAdd(); };
@@ -165,7 +191,7 @@ function renderAdd() {
     if (taken) { toast(`A transcript named “${taken.project}” already exists in another project: choose another name`, 'error'); return; }
     $('#addBtn').disabled = true;
     try {
-      await api('POST', '/api/batch/tasks', { tasks: d.map(r => ({ url: r.url, headers: r.headers, project: r.project, folder: st.folder, auto_frames: r.auto_frames, beautify: r.beautify, facts: !!r.facts })) });
+      await api('POST', '/api/batch/tasks', { tasks: d.map(r => ({ url: r.url, headers: r.headers, project: r.project, folder: st.folder, auto_frames: r.frames !== 'off', frames: r.frames, engine: st.engine, beautify: r.beautify, facts: !!r.facts })) });
       toast(`${d.length} task${d.length > 1 ? 's' : ''} added`, 'ok');
       st.draft = null; st.text = ''; st.rows = [];
       renderAdd();
@@ -188,12 +214,12 @@ Promise.all([api('GET', '/api/folders'), api('GET', '/api/settings')]).then(([fs
 }).catch(() => {});
 
 // ── Queue ──────────────────────────────────────────────────────────────────
-const STAGES = ['download', 'recognize', 'beautify', 'facts'];
-const STAGE_LABEL = { download: 'Download', recognize: 'Transcribe', beautify: 'Beautify', facts: 'Facts' };
+const STAGES = ['download', 'recognize', 'process', 'beautify', 'facts'];
+const STAGE_LABEL = { download: 'Download', recognize: 'Transcribe', process: 'Process', beautify: 'Beautify', facts: 'Facts' };
 // A meeting transcript file is imported, not transcribed
 const stageLabel = (t, n) => (n === 'recognize' && t.kind === 'transcript' ? 'Import' : STAGE_LABEL[n]);
 const STATE_LABEL = {
-  queued: 'Queued', download: 'Downloading', recognize: 'Transcribing', beautify: 'Beautifying',
+  queued: 'Queued', download: 'Downloading', recognize: 'Transcribing', process: 'Processing', 'waiting-process': 'Waiting to process', beautify: 'Beautifying',
   'waiting-recognize': 'Waiting to transcribe', 'waiting-beautify': 'Waiting to beautify', facts: 'Extracting facts',
   'waiting-facts': 'Waiting for facts', hold: 'On hold', done: 'Done',
 };
@@ -225,7 +251,8 @@ function activity(t) {
     return `<div class="b-act mono">${esc(txt || 'Starting…')}</div>`;
   }
   if (t.state === 'waiting-recognize') return '<div class="b-act">Downloaded · waiting for the recognizer (one video at a time)</div>';
-  if (t.state === 'waiting-beautify') return '<div class="b-act">Transcribed · waiting for Beautify (one at a time)</div>';
+  if (t.state === 'waiting-process') return '<div class="b-act">Transcribed · waiting to pick key frames, read them and tell the speakers apart (one at a time)</div>';
+  if (t.state === 'waiting-beautify') return '<div class="b-act">Processed · waiting for Beautify (one at a time)</div>';
   if (t.state === 'waiting-facts') return '<div class="b-act">Waiting for Extract facts (one at a time)</div>';
   if (t.state === 'queued') return '<div class="b-act">Waiting for a download slot</div>';
   if (t.state === 'done') {
@@ -251,7 +278,8 @@ function taskCard(t) {
   const log = t.stages.download.log || [];
   const open = st.open.has(t.id);
   const sub = t.stages.download.subtitles;
-  const opts = [t.auto_frames ? 'auto frames' : '', t.beautify ? 'beautify' : 'no beautify', t.facts ? 'facts' : '',
+  const fp = t.auto_frames && FRAME_POLICIES.find(([v]) => v === (t.frames || 'auto'));
+  const opts = [t.engine ? ENGINE_NAMES[t.engine] || t.engine : '', fp ? `frames: ${fp[3]}` : '', t.beautify ? 'beautify' : 'no beautify', t.facts ? 'facts' : '',
     sub ? `subtitles: ${sub.lang}${sub.auto ? ' (auto)' : ''}` : ''].filter(Boolean).join(' · ');
   const sid = t.stages.recognize.sid;
   return `<article class="b-task ${t.state}" data-id="${t.id}">
@@ -371,6 +399,8 @@ async function load() {
     const d = await api('GET', '/api/batch');
     st.tasks = d.tasks;
     $('#parInp').value = d.parallel;
+    st.ai = d.ai || null;
+    if (st.draft) renderAdd();
     const y = d.ytdlp, h = d.hints, warn = $('#ytdlpWarn');
     const stale = y && y.age_days > d.ytdlp_stale_days;
     if (!y) warn.innerHTML = `yt-dlp is not installed, downloads will be put on hold: <span class="mono">${esc(h.ytdlp)}</span>`;

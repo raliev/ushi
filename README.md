@@ -68,6 +68,7 @@ To run from source instead, see [Setup](#setup); to build the app yourself, [mac
 - Capture the full screen, an area or one window (even when covered).
 - **Auto frames**: a frame every second, kept only when a new scene stays on screen (pixel triage + CLIP filter that drops talking heads); **Detect video** crops to the player inside a browser or call window. See [Auto frames](#auto-frames).
 - Hide lines, screenshots and frames (one by one or "this and the similar ones"); **Pick** keeps the N frames that were talked about most.
+- **Key frames**: every frame in a grid, click to keep or drop; or let the app suggest them -- similar frames grouped (a slide built up step by step counts as one; the last or the richest is kept) or a vision LLM looking at numbered contact sheets (its prompt is editable with the project's prompts). When a session has more frames than a reader needs (over ~1.5 a minute), the app suggests picking them before their text is read.
 - **Describe**: a vision LLM describes a screenshot or frame; descriptions and OCR are condensed into screen notes for Beautify.
 
 **Projects and knowledge.**
@@ -358,6 +359,14 @@ The steps are separate scripts: `packaging/build_python.sh` (relocatable [python
 How it runs: the app starts the bundled `server.py` on a free local port and opens it in a window. Data lives in `~/Library/Application Support/ushi/data` (`…/Voice Rec/data` for an install from before the rename; `projects/`, `.webui/`, `logs/server.log`); **File → Change Data Folder…** points it elsewhere, e.g. at this repo to reuse its projects. On first launch the bundled models are copied into `data/models` (an APFS clone: instant and no extra disk space when the app is in /Applications), so the libraries see a normal writable cache. Beautify and chat use [Claude Code](https://claude.com/claude-code) when it is installed (`claude` is looked up in the login shell's `PATH`), or an LLM API: Gemini, OpenAI, Anthropic, OpenRouter or any OpenAI-compatible host (Ollama, LM Studio, vLLM) -- chosen on first launch or in **Settings → AI** (`llm_api.py`; keys are kept in `.webui/secrets.json`, mode 600, or taken from `GEMINI_API_KEY`, `OPENAI_API_KEY`, ...). Code paths: `VOICE_REC_DATA` (data folder), `VOICE_REC_SILERO_DIR`, `VOICE_REC_RECORDER_PYTHON`; without them the console tools and `server.py` behave exactly as before.
 
 Signing: with a "Developer ID Application" certificate in the keychain the build is signed with it, and notarized when `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` are set -- then it opens on any Mac with no warnings. Otherwise it is signed with a self-signed code signing certificate if the keychain has one (`MAC_SIGN_IDENTITY`, default `ushi signing`; Keychain Access → Certificate Assistant → Create a Certificate → type *Code Signing*; it does not have to be trusted). Every build then carries the same identity, so macOS keeps the Microphone / Screen Recording permissions when the app is updated; keep a `.p12` backup of the certificate, a new one means granting them once more. Without any certificate the app is signed ad hoc and the permissions are asked for again after every update. Either way, without a Developer ID, on another Mac the first launch is blocked as from an unidentified developer -- open it once via right-click → **Open** (macOS 15+: System Settings → Privacy & Security → **Open Anyway**), or run `xattr -cr "/Applications/ushi.app"`. macOS then asks for Microphone, Screen Recording (first screenshot) and Accessibility (selection capture) permissions; **Help** has shortcuts to these settings.
+
+### Processing after the recognition
+
+From the web UI and the Batch queue the recognizer stops after the text; the slower rest -- picking the key frames, reading the text on the kept ones (OCR), telling the speakers apart and naming them by voice -- is `postprocess.py`. After a recording the app asks whether to run it now, with Beautify after it or without; **Process** (next to Beautify) runs it again, whole or one step at a time. The Batch queue runs it as its own stage, picking the key frames as set for each video (all, only when there are too many, similar ones grouped, a vision model). Run from the console, `main.py` still does all of it itself.
+
+```bash
+python postprocess.py <transcript> <session id> --steps select,ocr,speakers --frames auto
+```
 
 ### Re-diarization
 

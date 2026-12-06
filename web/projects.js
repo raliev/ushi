@@ -186,6 +186,7 @@ function renderDetail() {
 
     <div class="panel pf-card">
       <div class="pf-sec-head"><h2>Transcripts</h2><span class="pf-muted">${d.transcripts.length} in this project</span><div class="spacer"></div>
+        <a class="ghost-btn small" id="addTaskBtn" href="/batch?folder=${encodeURIComponent(f.id)}" target="ushi-batch" title="Videos, YouTube links or audio files to transcribe into this project (Batch)">Add transcription task…</a>
         <button class="ghost-btn small" id="importBtn" title="Existing meeting transcripts (.vtt, .srt, Teams .docx / .txt): a transcript each, ready to beautify">Import transcripts…</button>
         <input type="file" id="importFile" accept=".vtt,.srt,.docx,.txt" multiple hidden></div>
       <div class="pf-trs">${d.transcripts.length ? d.transcripts.map(transcriptRow).join('')

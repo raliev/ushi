@@ -159,6 +159,27 @@ and terms. Reply with the Markdown only.
 {text}
 """
 
+FRAME_PICK_PROMPT = """\
+The images below are contact sheets of {count} frames captured from the screen during the recording \
+"{transcript}": the frames are numbered 1 to {last} in the order they were shown (the red number in the \
+corner of each), on {sheets} sheet(s), left to right, top to bottom.
+
+They will illustrate a written version of the recording, and the reader wants each thing shown once. \
+Name the frames to REMOVE:
+- duplicates: the same slide, page or picture again, also with a pointer, a highlight or a tooltip over it;
+- intermediate steps: when a slide, diagram, table or page is built up step by step (lines, arrows, \
+numbers added one after another), keep only the most complete step, usually the last one;
+- frames with nothing useful: empty or nearly empty screens, transitions, a person on camera with \
+nothing else.
+Keep every frame that shows something new: another slide, other text, other numbers, another diagram. \
+When unsure, keep it.
+
+Shown at (frame: time):
+{times}
+
+Answer with JSON only: {"remove": [numbers]}
+"""
+
 MERGE_SUMMARY = """\
 The session was long, so it was summarized in parts. Merge these partial summaries into ONE summary in the \
 same format and language: one title, one list per section, no repetitions, keep every decision, number, \
@@ -186,6 +207,15 @@ TEMPLATES = {
             "transcript": "transcript name", "date": "session date", "time_range": "first–last time",
             "part_note": "for a long session: which part this is (empty otherwise)",
             "notes": "the transcript's notes", "text": "the source: the Beautified document as text, else the transcript",
+        },
+    },
+    "frame_pick": {
+        "title": "Key frames", "default": FRAME_PICK_PROMPT,
+        "help": "Frames → Choose key frames → Ask the vision model, and the batch's “Key frames: vision AI”: "
+                "which auto frames repeat others. The frames go to the model as numbered contact sheets.",
+        "placeholders": {
+            "transcript": "transcript name", "count": "how many frames", "last": "the last frame's number",
+            "sheets": "how many contact sheets", "times": "“number: time” of every frame, one a line",
         },
     },
 }

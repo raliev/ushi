@@ -252,6 +252,7 @@ class Recorder:
                     cmd.append("--no-voice-learn")
         if opts.get("save_audio"):
             cmd.append("--save-audio")
+        cmd.append("--defer-post")      # key frames, their text and the speakers: post_jobs
         if opts.get("auto_frames"):
             cmd += ["--auto-frames", "1"]
         if not settings.get("frames_l1", True):
@@ -609,13 +610,207 @@ class Recorder:
             hub.emit({"type": "session_changed", "project": project, "sid": sid, "finished": True})
             has_speech = S.transcript_path(project, sid).exists() and any(
                 e["kind"] == "speech" for e in S.parse_transcript(S.read_transcript(project, sid)))
-            if S.load_settings().get("auto_final_beautify") and has_speech and not self.options.get("batch"):
+            post = await asyncio.to_thread(post_info, project, sid) if has_speech else {}
+            if post.get("pending") and not self.options.get("batch"):
+                # The batch runs it itself; here the user says whether to go on to Beautify
+                # (and gets to pick key frames first when there are too many).
+                hub.emit({"type": "offer_post", "project": project, "sid": sid, "post": post})
+            elif S.load_settings().get("auto_final_beautify") and has_speech and not self.options.get("batch"):
                 # Ask in the UI instead of starting a long run on its own; "Not now" leaves
                 # the Beautify button as the way to start it later.
                 hub.emit({"type": "offer_beautify", "project": project, "sid": sid})
 
 
 recorder = Recorder()
+
+
+# ── Processing after the recognition (postprocess.py) ───────────────────────
+
+POST_STEPS = ("select", "ocr", "speakers")
+POST_LABEL = {"select": "Key frames", "ocr": "Text on frames", "speakers": "Speakers"}
+
+
+def post_info(project: str, sid: str) -> dict:
+    """What the Process step can do for a session and what is left from the recognition:
+    {pending: [steps], done: {step: time}, can: {step: bool}, why: {step: reason}, frames: summary}."""
+    import frame_pick
+    import postprocess
+    pdir = S.project_dir(project)
+    state = postprocess.load_state(pdir, sid)
+    frames = frame_pick.summary(project, sid)
+    has_pkl = postprocess.pkl_path(pdir, sid).exists()
+    can = {"select": frames["count"] > 0, "ocr": frames["count"] > 0, "speakers": has_pkl}
+    why = {"select": "" if can["select"] else "No auto frames in this session",
+           "ocr": "" if can["ocr"] else "No auto frames in this session",
+           "speakers": "" if has_pkl else "Recognized with Speakers off: no voice data to tell speakers apart"}
+    pending = [s for s in state.get("pending", []) if can.get(s) and s != "select"]
+    # Too many frames is worth a word only until the user (or the batch) has picked the key ones
+    frames["picked"] = bool(state.get("done", {}).get("select"))
+    frames["many"] = frames["many"] and not frames["picked"]
+    return {"pending": pending, "done": state.get("done", {}), "can": can, "why": why, "frames": frames,
+            "job": post_jobs.public(post_jobs.jobs.get((project, sid)))}
+
+
+def _post_mark(project: str, sid: str, step: str):
+    """The user did a step by hand (picked the key frames): it is done, not pending."""
+    import postprocess
+    pdir = S.project_dir(project)
+    state = postprocess.load_state(pdir, sid)
+    state.setdefault("done", {})[step] = time.time()
+    state["pending"] = [s for s in state.get("pending", []) if s != step]
+    postprocess.save_state(pdir, sid, state)
+
+
+class PostJobs:
+    """postprocess.py runs: key frames, the text on them, the speakers. One per session."""
+
+    def __init__(self):
+        self.jobs: dict[tuple[str, str], dict] = {}
+        self.procs: dict[tuple[str, str], asyncio.subprocess.Process] = {}
+
+    @staticmethod
+    def public(job: dict | None) -> dict | None:
+        return {k: v for k, v in job.items() if k != "log"} if job else None
+
+    def broadcast(self, job: dict):
+        hub.emit({"type": "post", **self.public(job)})
+
+    def running(self, project: str, sid: str) -> bool:
+        j = self.jobs.get((project, sid))
+        return bool(j and j["status"] == "running")
+
+    async def start(self, project: str, sid: str, steps: list[str], policy: str = "all",
+                    then_beautify: bool = False) -> dict:
+        key = (project, sid)
+        if self.running(project, sid):
+            raise HTTPException(409, "Processing is already running for this session")
+        if jobs.running(project, sid):
+            raise HTTPException(409, "Beautify is running for this session: process it when it is done")
+        if recorder.active and recorder.project == project and recorder.sid == sid:
+            raise HTTPException(409, "The session is still being recorded")
+        info = await asyncio.to_thread(post_info, project, sid)
+        steps = [s for s in POST_STEPS if s in steps and info["can"][s]]
+        if not steps:
+            raise HTTPException(400, " ".join(dict.fromkeys(v for v in info["why"].values() if v))
+                                or "Nothing to process")
+        settings = S.load_settings()
+        pdir = S.project_dir(project)
+        sdir = S.session_dir(project, sid)
+        sdir.mkdir(parents=True, exist_ok=True)
+        events_path = sdir / "post.events.jsonl"
+        events_path.write_text("")
+        cmd = [recorder_python(settings), "-u", str(ROOT / "postprocess.py"), project, sid,
+               "--project-dir", str(pdir.resolve()), "--steps", ",".join(steps), "--frames", policy,
+               "--events", str(events_path)]
+        if "speakers" in steps and settings.get("voice_bank", True):
+            for b in VI.banks_for(project):
+                cmd += ["--voice-bank", str(b.root)]
+            if settings.get("voice_learn") is False:
+                cmd.append("--no-voice-learn")
+        job = {"project": project, "sid": sid, "status": "running", "started": time.time(), "steps": steps,
+               "state": {s: "waiting" for s in steps}, "lines": {}, "detail": "Starting", "progress": None,
+               "beautify": then_beautify, "error": "", "log": deque(maxlen=200)}
+        self.jobs[key] = job
+        detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                  if native_helpers.IS_WINDOWS else {"start_new_session": True})
+        self.procs[key] = await asyncio.create_subprocess_exec(
+            *cmd, cwd=str(S.DATA_ROOT), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, env=native_helpers.child_env(), limit=STREAM_LIMIT, **detach)
+        self.broadcast(job)
+        asyncio.get_running_loop().create_task(self._run(job, events_path))
+        return self.public(job)
+
+    def _event(self, job: dict, ev: dict):
+        t = ev.get("type")
+        if t == "post_step":
+            job["state"][ev["step"]] = ev["state"]
+            if ev.get("line"):
+                job["lines"][ev["step"]] = ev["line"]
+            job["detail"] = POST_LABEL[ev["step"]] if ev["state"] == "running" else job["detail"]
+            job["progress"] = None
+        elif t == "status" and ev.get("detail"):
+            job["detail"] = ev["detail"]
+        elif t == "post_progress":
+            job["progress"] = round(100 * ev["done"] / max(1, ev["total"]))
+            job["detail"] = f"Reading text on frames: {ev['done']} of {ev['total']}"
+        elif t in ("frame_ocr", "frame_ocr_error"):
+            hub.emit({"type": "frame", "project": job["project"], "sid": job["sid"],
+                      "scene": {"id": ev["id"], "ocr_ready": t == "frame_ocr"}})
+            return
+        elif t == "diarization" and ev.get("state") == "labeling":
+            job["detail"] = f"Labeling the lines: {ev.get('speakers')} speaker(s)"
+        else:
+            return
+        self.broadcast(job)
+
+    async def _run(self, job: dict, events_path: Path):
+        key = (job["project"], job["sid"])
+        proc = self.procs[key]
+
+        async def read_output():
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                job["log"].append(line.decode("utf-8", "replace").rstrip())
+
+        async def tail():
+            pos = 0
+            while True:
+                try:
+                    with open(events_path, encoding="utf-8") as f:
+                        f.seek(pos)
+                        chunk = f.read()
+                        pos = f.tell()
+                except OSError:
+                    chunk = ""
+                for line in chunk.splitlines():
+                    try:
+                        self._event(job, json.loads(line))
+                    except (ValueError, KeyError):
+                        pass
+                if proc.returncode is not None and not chunk:
+                    break
+                await asyncio.sleep(0.4)
+
+        loop = asyncio.get_running_loop()
+        reader, tailer = loop.create_task(read_output()), loop.create_task(tail())
+        await proc.wait()
+        await reader
+        await tailer
+        failed = [s for s in job["steps"] if job["state"].get(s) == "error"]
+        if job.get("cancelled"):
+            job["status"], job["error"] = "cancelled", "Stopped"
+        elif failed or proc.returncode not in (0, 1):
+            job["status"] = "error"
+            job["error"] = "; ".join(f"{POST_LABEL[s]}: {job['lines'].get(s, 'failed')}" for s in failed) \
+                or ("\n".join(list(job["log"])[-8:]) or f"Exited with code {proc.returncode}")
+        else:
+            job["status"] = "done"
+        job["detail"] = ""
+        job["finished"] = time.time()
+        self.procs.pop(key, None)
+        self.broadcast(job)
+        hub.emit({"type": "session_changed", "project": job["project"], "sid": job["sid"]})
+        if "select" in job["steps"]:
+            hub.emit({"type": "visibility", "project": job["project"], "sid": job["sid"],
+                      "visibility": S.load_visibility(job["project"], job["sid"])})
+        if job["beautify"] and job["status"] == "done":
+            try:
+                await jobs.start(job["project"], job["sid"], "final")
+            except HTTPException as e:
+                hub.emit({"type": "toast", "level": "error", "text": f"Beautify: {e.detail}"})
+
+    async def cancel(self, project: str, sid: str):
+        job = self.jobs.get((project, sid))
+        proc = self.procs.get((project, sid))
+        if job and job["status"] == "running":
+            job["cancelled"] = True
+        if proc and proc.returncode is None:
+            proc.terminate()
+
+
+post_jobs = PostJobs()
 
 
 # ── Beautify jobs ────────────────────────────────────────────────────────────
@@ -639,6 +834,8 @@ class BeautifyJobs:
         key = (project, sid)
         if self.running(project, sid):
             raise HTTPException(409, "Beautify is already running for this session")
+        if post_jobs.running(project, sid):
+            raise HTTPException(409, "The session is being processed (speakers, frames): Beautify when it is done")
         live = recorder.active and recorder.project == project and recorder.sid == sid
         if mode == "final" and live:
             mode = "full"
@@ -866,6 +1063,35 @@ class ServerRunner:
         elif recorder.state == "error" and not res["complete"]:
             res["error"] = f"{recorder.error}\n{recorder.detail}".strip()
         return res
+
+    async def process(self, task, stage, sid, update):
+        """Key frames (the task's choice), the text on the kept ones, the speakers: post_jobs."""
+        key = (task["project"], sid)
+        while post_jobs.running(*key):
+            update(note="Waiting: this session is already being processed")
+            await asyncio.sleep(2)
+        info = await asyncio.to_thread(post_info, *key)
+        steps = [s for s in POST_STEPS if info["can"][s]]
+        if not steps:
+            return {"ok": True, "line": "Nothing to process (no frames, speakers off)"}
+        try:
+            await post_jobs.start(*key, steps, task.get("frames") or ("auto" if task.get("auto_frames") else "all"))
+        except HTTPException as e:
+            return {"ok": False, "error": str(e.detail)}
+        try:
+            while True:
+                job = post_jobs.jobs.get(key)
+                if not job or job["status"] != "running":
+                    break
+                update(line=job.get("detail") or "Processing", progress=job.get("progress"), note="")
+                await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            await post_jobs.cancel(*key)
+            raise
+        job = post_jobs.jobs.get(key) or {}
+        return {"ok": job.get("status") == "done", "error": job.get("error") or job.get("status"),
+                "line": " · ".join(f"{POST_LABEL[s]}: {job['lines'][s]}" for s in job.get("steps", [])
+                                   if job.get("lines", {}).get(s))}
 
     async def facts(self, task, stage, sid, update):
         update(note="Extracting facts", line="")
@@ -2658,7 +2884,19 @@ async def batch_page():
 async def batch_list():
     return {"tasks": [_batch_public(t) for t in batch_queue.tasks], "parallel": batch_orch.parallel,
             "ytdlp": await asyncio.to_thread(batch.ytdlp_info), "ytdlp_stale_days": batch.YTDLP_STALE_DAYS,
-            "hints": batch.HINTS}
+            "hints": batch.HINTS, "ai": _batch_ai()}
+
+
+def _batch_ai() -> dict:
+    """The models a batch run uses (set in Settings): recognition default, Beautify, the vision model."""
+    settings = S.load_settings()
+    vis = image_notes.vision_config(settings)
+    ai = llm_api.status(settings, bool(claude_cli.claude_binary()))
+    return {"engine": settings.get("engine") or "whisper", "engines": list(ENGINES),
+            "speakers": str(settings.get("speakers") or "auto"),
+            "beautify": ai["label"], "beautify_problem": ai["problem"],
+            "vision": f"{llm_api.provider_name(vis['provider'], settings)} · {vis['model']}" if vis["provider"] else "",
+            "vision_problem": image_notes.vision_problem(vis)}
 
 
 @app.post("/api/batch/parse")
@@ -2871,6 +3109,75 @@ async def frames_select(project: str, sid: str, data: dict = Body(default={})):
     await asyncio.to_thread(SF.select, project, sid, n)
     hub.emit({"type": "visibility", "project": project, "sid": sid, "visibility": S.load_visibility(project, sid)})
     return SF.frames_payload(project, sid)
+
+
+@app.get("/api/projects/{project}/sessions/{sid}/post")
+async def post_get(project: str, sid: str):
+    """What Process (key frames, the text on them, speakers) can do / has left for a session."""
+    return await asyncio.to_thread(post_info, S.safe_name(project), S.safe_name(sid))
+
+
+@app.post("/api/projects/{project}/sessions/{sid}/post")
+async def post_start(project: str, sid: str, data: dict = Body(default={})):
+    """{steps: [select, ocr, speakers], beautify: bool, frames: policy for select}."""
+    project, sid = S.safe_name(project), S.safe_name(sid)
+    steps = [str(x) for x in (data.get("steps") or ["ocr", "speakers"])]
+    return await post_jobs.start(project, sid, steps, str(data.get("frames") or "all"), bool(data.get("beautify")))
+
+
+@app.post("/api/projects/{project}/sessions/{sid}/post/stop")
+async def post_stop(project: str, sid: str):
+    await post_jobs.cancel(S.safe_name(project), S.safe_name(sid))
+    return {"ok": True}
+
+
+@app.get("/api/projects/{project}/sessions/{sid}/post/log")
+async def post_log(project: str, sid: str):
+    job = post_jobs.jobs.get((S.safe_name(project), S.safe_name(sid)))
+    return {"log": list(job["log"]) if job else []}
+
+
+@app.get("/api/projects/{project}/sessions/{sid}/frames/pick")
+async def frames_pick_info(project: str, sid: str):
+    """The key frame picker: every frame in time order (numbered as the model sees them), whether
+    there are too many, and the vision model that would be asked."""
+    import frame_pick
+    project, sid = S.safe_name(project), S.safe_name(sid)
+    fr = await asyncio.to_thread(frame_pick.frames, project, sid)
+    info = await asyncio.to_thread(frame_pick.summary, project, sid)
+    cfg = image_notes.vision_config()
+    return {"frames": [{**{k: f[k] for k in ("no", "id", "time", "hidden", "cls")}, "url": S.file_url(f["path"])}
+                       for f in fr],
+            "summary": info, "vision": {"model": cfg["model"], "provider": llm_api.provider_name(cfg["provider"])
+                                        if cfg["provider"] else "", "problem": image_notes.vision_problem(cfg)},
+            "folder": S.folder_of(project)["id"]}
+
+
+@app.post("/api/projects/{project}/sessions/{sid}/frames/suggest")
+async def frames_suggest(project: str, sid: str, data: dict = Body(default={})):
+    """{method: similar-latest | similar-richest | llm} → {keep: [ids], ...}; nothing is changed."""
+    import frame_pick
+    project, sid = S.safe_name(project), S.safe_name(sid)
+    method = str(data.get("method") or "similar-latest")
+    try:
+        if method == "llm":
+            return await asyncio.to_thread(frame_pick.llm_pick, project, sid)
+        if method not in ("similar-latest", "similar-richest"):
+            raise ValueError(f"Unknown method: {method}")
+        return await asyncio.to_thread(frame_pick.suggest_similar, project, sid, method.split("-", 1)[1])
+    except (RuntimeError, ValueError) as e:
+        _err(e)
+
+
+@app.put("/api/projects/{project}/sessions/{sid}/frames/keep")
+async def frames_keep(project: str, sid: str, data: dict = Body(...)):
+    """{keep: [frame ids]}: exactly these frames go to Beautify, the others are hidden."""
+    import frame_pick
+    project, sid = S.safe_name(project), S.safe_name(sid)
+    vis = await asyncio.to_thread(frame_pick.keep_only, project, sid, [int(x) for x in data.get("keep") or []])
+    await asyncio.to_thread(_post_mark, project, sid, "select")
+    hub.emit({"type": "visibility", "project": project, "sid": sid, "visibility": vis})
+    return vis
 
 
 @app.post("/api/projects/{project}/sessions/{sid}/visibility")

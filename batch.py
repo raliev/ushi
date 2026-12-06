@@ -56,7 +56,11 @@ import external
 import native_helpers
 import sessions as S
 
-STAGES = ("download", "recognize", "beautify", "facts")
+STAGES = ("download", "recognize", "process", "beautify", "facts")
+# What the process stage (postprocess.py) does with the auto frames of a video, before their OCR
+# (frame_pick.py): keep all, pick key frames when there are too many, always pick them.
+FRAME_POLICIES = ("all", "auto", "similar-latest", "similar-richest", "llm")
+ASR_ENGINES = ("whisper", "gigaam", "parakeet")
 # meeting transcripts (Teams .vtt, ...) are imported instead of recognized (imports.py)
 TRANSCRIPT_SUFFIXES = (".vtt", ".srt", ".docx")
 DEFAULT_PARALLEL = 3
@@ -246,6 +250,22 @@ def _check_folder(spec: dict, project: str) -> str:
     return folder["id"]
 
 
+def _frames(spec: dict, possible: bool = True) -> dict:
+    """auto_frames (on/off) and frames (the key frames policy) of a spec; "frames": "off" or an
+    old spec's auto_frames false turn the frames off."""
+    policy = str(spec.get("frames") or "auto")
+    on = possible and policy != "off" and bool(spec.get("auto_frames", True))
+    if on and policy not in FRAME_POLICIES:
+        raise ValueError(f"Unknown key frames choice: {policy} (one of off, {', '.join(FRAME_POLICIES)})")
+    out = {"auto_frames": on, "frames": policy if on else "off"}
+    engine = str(spec.get("engine") or "")
+    if engine:
+        if engine not in ASR_ENGINES:
+            raise ValueError(f"Unknown recognition engine: {engine}")
+        out["engine"] = engine
+    return out
+
+
 def check_spec(spec: dict) -> dict:
     """Validated task spec; raises ValueError with a readable reason."""
     if spec.get("error"):
@@ -258,7 +278,7 @@ def check_spec(spec: dict) -> dict:
         if not S.transcript_path(project, sid).exists():
             raise ValueError(f"No session {sid} in “{project}”")
         return {"url": "", "kind": "transcript", "video_id": f"{project}/{sid}", "project": project, "sid": sid,
-                "folder": S.folder_of(project)["id"], "title": str(spec.get("title") or ""), "auto_frames": False,
+                "folder": S.folder_of(project)["id"], "title": str(spec.get("title") or ""), **_frames(spec, False),
                 "beautify": bool(spec.get("beautify", True)), "facts": bool(spec.get("facts", False))}
     lp = local_path(url)
     if lp and lp.suffix.lower() in TRANSCRIPT_SUFFIXES:
@@ -269,7 +289,7 @@ def check_spec(spec: dict) -> dict:
         project = str(spec.get("project") or "").strip() or imports.transcript_name(lp.name)
         S.safe_name(project)
         return {"url": str(lp), "kind": "transcript", "video_id": file_id(lp), "project": project,
-                "folder": _check_folder(spec, project), "size": lp.stat().st_size, "auto_frames": False,
+                "folder": _check_folder(spec, project), "size": lp.stat().st_size, **_frames(spec, False),
                 "beautify": bool(spec.get("beautify", True)), "facts": bool(spec.get("facts", False))}
     if lp:
         lp = lp.resolve()
@@ -284,7 +304,7 @@ def check_spec(spec: dict) -> dict:
         return {"url": str(lp), "kind": "file", "video_id": file_id(lp), "project": project,
                 "folder": _check_folder(spec, project), "audio_only": audio, "size": lp.stat().st_size,
                 # an audio file has no picture: auto frames would capture the screen instead
-                "auto_frames": False if audio else bool(spec.get("auto_frames", True)),
+                **_frames(spec, not audio),
                 "beautify": bool(spec.get("beautify", True)), "facts": bool(spec.get("facts", False))}
     headers = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
     vid = youtube_id(url)
@@ -301,7 +321,7 @@ def check_spec(spec: dict) -> dict:
     project = str(spec.get("project") or "").strip() or (vid if kind == "youtube" else vid[:8])
     S.safe_name(project)        # letters, digits, . _ - and spaces
     out = {"url": url, "kind": kind, "video_id": vid, "project": project, "folder": _check_folder(spec, project),
-           "auto_frames": bool(spec.get("auto_frames", True)), "beautify": bool(spec.get("beautify", True)),
+           **_frames(spec), "beautify": bool(spec.get("beautify", True)),
            "facts": bool(spec.get("facts", False))}
     if headers:
         out["headers"] = headers
@@ -357,6 +377,8 @@ def new_task(spec: dict) -> dict:
             else {"status": "pending", "ready": now},
             "recognize": {"status": "done", "sid": spec["sid"], "complete": True, "line": "Imported", "finished": now}
             if imported else {"status": "pending", **({"ready": now} if local else {})},
+            # key frames, the text on them, speakers (postprocess.py); an imported transcript has none
+            "process": {"status": "skipped"} if spec["kind"] == "transcript" else {"status": "pending"},
             "beautify": {"status": "pending", **({"ready": now} if imported else {})} if spec["beautify"]
             else {"status": "skipped"},
             "facts": {"status": "pending"} if spec.get("facts") else {"status": "skipped"},
@@ -485,6 +507,10 @@ class Queue:
             except Exception as e:
                 print(f"[batch] could not read {path}: {e}", file=sys.stderr)
         for t in self.tasks:          # tasks from before a stage existed
+            if "process" not in t["stages"] and t.get("kind") != "transcript" \
+                    and t["stages"].get("recognize", {}).get("status") != "done":
+                # not recognized yet: the recognizer now leaves the frames' text and speakers to it
+                t["stages"]["process"] = {"status": "pending"}
             for name in STAGES:
                 t["stages"].setdefault(name, {"status": "skipped"})
         # Whatever was running when the last process ended didn't finish.
@@ -542,6 +568,7 @@ class Queue:
 class Orchestrator:
     """Starts stages as slots free up. Runners do the work:
          runner.recognize(task, stage, file, update) -> {"sid", "position", "complete", "error"}
+         runner.process(task, stage, sid, update) -> {"ok", "line", "error"}
          runner.beautify(task, stage, update) -> {"ok", "error", "v"}
     update(**fields) sets display fields on the stage (line, progress, note) and notifies."""
 
@@ -562,10 +589,10 @@ class Orchestrator:
         return sum(1 for (_, s) in self.running if s == stage)
 
     def _eligible(self, stage: str) -> list[dict]:
-        prev = {"recognize": "download", "beautify": "recognize", "facts": "beautify"}.get(stage)
+        prev = {"recognize": "download", "process": "recognize", "beautify": "process", "facts": "beautify"}.get(stage)
         out = [t for t in self.q.tasks if t["stages"][stage]["status"] == "pending"
                and (prev is None or t["stages"][prev]["status"] in ("done", "skipped"))
-               and (stage != "facts" or t["stages"]["recognize"]["status"] == "done")
+               and (stage not in ("facts", "process") or t["stages"]["recognize"]["status"] == "done")
                and (t["id"], stage) not in self.running]
         # first come, first served: when the task got to this stage
         return sorted(out, key=lambda t: t["stages"][stage].get("ready") or t["created"])
@@ -573,7 +600,8 @@ class Orchestrator:
     def _schedule(self):
         for t in self._eligible("download")[:max(0, self.parallel - self.busy("download"))]:
             self._start(t, "download", self._download(t))
-        for stage, fn in (("recognize", self._recognize), ("beautify", self._beautify), ("facts", self._facts)):
+        for stage, fn in (("recognize", self._recognize), ("process", self._process), ("beautify", self._beautify),
+                          ("facts", self._facts)):
             if not self.busy(stage):
                 ready = self._eligible(stage)
                 if ready:
@@ -843,6 +871,18 @@ class Orchestrator:
             s.update(status="hold", complete=False,
                      error=res.get("error") or f"{where} before the end: restart to continue from there")
 
+    async def _process(self, task: dict):
+        s = task["stages"]["process"]
+        sid = task["stages"]["recognize"].get("sid")
+        if not sid:
+            s.update(status="hold", error="No transcription session to process")
+            return
+        res = await self.runner.process(task, s, sid, self.updater(task, "process"))
+        if res.get("ok"):
+            s.update(status="done", line=res.get("line") or "Processed", progress=None)
+        else:
+            s.update(status="hold", error=res.get("error") or "Processing failed")
+
     async def _beautify(self, task: dict):
         s = task["stages"]["beautify"]
         sid = task["stages"]["recognize"].get("sid")
@@ -915,7 +955,8 @@ def resume_point(project: str, sid: str) -> float:
 def recognize_args(task: dict, stage: dict, settings: dict) -> dict:
     """The recognizer options shared by both runners: global settings + the task's."""
     return {
-        "engine": settings.get("engine") or "whisper", "extra_engines": settings.get("extra_engines") or "",
+        "engine": task.get("engine") or settings.get("engine") or "whisper",
+        "extra_engines": settings.get("extra_engines") or "",
         "lang": settings.get("lang") or "auto",
         "speakers": str(settings.get("speakers") or "auto"), "pause": float(settings.get("pause") or 1.5),
         "auto_frames": bool(task.get("auto_frames")), "start": float(stage.get("position") or 0),
@@ -948,6 +989,7 @@ class CliRunner:
             cmd += ["--speakers", o["speakers"]]
         if o["auto_frames"]:
             cmd += ["--auto-frames", "1"]
+        cmd.append("--defer-post")          # the process stage: key frames first, then their OCR
         if o["start"] > 0:
             cmd += ["--start", f"{o['start']:.2f}"]
         if o["continue_sid"] and S.transcript_path(task["project"], o["continue_sid"]).exists():
@@ -1009,6 +1051,32 @@ class CliRunner:
         if proc.returncode not in (0, -signal.SIGINT) and not res.get("complete"):
             res["error"] = f"Recognizer exited with code {proc.returncode}:\n" + "\n".join(tail[-6:])
         return res
+
+    async def process(self, task, stage, sid, update):
+        cmd = [self.python, "-u", str(S.ROOT / "postprocess.py"), task["project"], sid,
+               "--project-dir", str(S.project_dir(task["project"]).resolve()),
+               "--frames", task.get("frames") or ("auto" if task.get("auto_frames") else "all")]
+        print(f"[{task['project']}] process: {' '.join(cmd[2:])}")
+        proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(S.DATA_ROOT), stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.STDOUT, env=native_helpers.child_env())
+        self.procs["process"] = proc
+        tail, lines = [], []
+        try:
+            async for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line:
+                    continue
+                tail.append(line)
+                del tail[:-10]
+                if line.startswith("[post] "):
+                    lines.append(line[7:].split(" (")[0])
+                    update(line=line[7:200])
+                print(f"[{task['project']}] {line}")
+            await proc.wait()
+        except asyncio.CancelledError:
+            proc.terminate()
+            raise
+        return {"ok": proc.returncode == 0, "line": " · ".join(lines), "error": "\n".join(tail[-4:])}
 
     async def beautify(self, task, stage, sid, update):
         cmd = [self.python, "-u", str(S.ROOT / "beautify.py"), task["project"], sid, "--mode", "final"]
