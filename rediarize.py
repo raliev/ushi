@@ -130,24 +130,8 @@ def build_diarized_lines(data, num_speakers, cluster_threshold):
     if not all_words:
         return []
 
-    # Group consecutive same-speaker words
-    items = []
-    current_speaker = all_words[0].speaker
-    current_words = [all_words[0]]
-    current_t = all_words[0].t_start
-
-    for word in all_words[1:]:
-        if word.speaker == current_speaker:
-            current_words.append(word)
-        else:
-            text = " ".join(w.text for w in current_words)
-            items.append(("speech", current_t, current_speaker, text))
-            current_speaker = word.speaker
-            current_words = [word]
-            current_t = word.t_start
-
-    text = " ".join(w.text for w in current_words)
-    items.append(("speech", current_t, current_speaker, text))
+    from postprocess import group_lines
+    items = group_lines(segments, sorted(t for t, _ in injections))
 
     for t_rel, label, content in data.get("fixed", []):   # app+mic mode: "Me" lines
         items.append(("speech", t_rel, label, content))

@@ -63,6 +63,37 @@ def pkl_path(project_dir: Path, sid: str) -> Path:
 
 # ── Speakers ─────────────────────────────────────────────────────────────────
 
+LINE_MAX_SEC = 60       # a longer run of one speaker is cut at the next sentence end
+SENTENCE_END = (".", "!", "?", "…")
+
+
+def group_lines(segments, cuts=()) -> list[tuple]:
+    """Consecutive words of one speaker as ("speech", time, speaker, text) lines. A line also
+    ends where the ASR segment ends (a pause), at a sentence end once it is LINE_MAX_SEC long,
+    and at every time in cuts (screenshots): a single speaker would otherwise be one line of
+    the whole recording with one time, and nothing could be placed inside it."""
+    cuts = list(cuts)
+    items, cur = [], None       # cur: [time, speaker, words, segment index]
+    ci = 0
+    for si, seg in enumerate(segments):
+        for w in seg.words:
+            crossed = False
+            while ci < len(cuts) and cuts[ci] <= w.t_start:
+                crossed = crossed or (cur is not None and cuts[ci] > cur[0])
+                ci += 1
+            if (cur and w.speaker == cur[1] and si == cur[3] and not crossed
+                    and not (w.t_start - cur[0] >= LINE_MAX_SEC
+                             and cur[2][-1].text.rstrip("»\"')]").endswith(SENTENCE_END))):
+                cur[2].append(w)
+                continue
+            if cur:
+                items.append(("speech", cur[0], cur[1], " ".join(x.text for x in cur[2])))
+            cur = [w.t_start, w.speaker, [w], si]
+    if cur:
+        items.append(("speech", cur[0], cur[1], " ".join(x.text for x in cur[2])))
+    return items
+
+
 def finalize_diarization(session_data, output_path, num_speakers, cluster_threshold,
                          raw_text=None, prefix_text="", refine=None):
     """Cluster embeddings, label words by speaker, rewrite the transcript.
@@ -113,24 +144,7 @@ def finalize_diarization(session_data, output_path, num_speakers, cluster_thresh
         print("[diarization] No words to label.")
         return
 
-    # Group consecutive same-speaker words into items
-    items = []  # (kind, time, speaker_or_0, text)
-    current_speaker = all_words[0].speaker
-    current_words = [all_words[0]]
-    current_t = all_words[0].t_start
-
-    for word in all_words[1:]:
-        if word.speaker == current_speaker:
-            current_words.append(word)
-        else:
-            text = " ".join(w.text for w in current_words)
-            items.append(("speech", current_t, current_speaker, text))
-            current_speaker = word.speaker
-            current_words = [word]
-            current_t = word.t_start
-
-    text = " ".join(w.text for w in current_words)
-    items.append(("speech", current_t, current_speaker, text))
+    items = group_lines(segments, sorted(t for t, _ in injections))  # (kind, time, speaker_or_0, text)
 
     # Lines whose speaker is known without clustering (app+mic mode: "Me")
     for t_rel, label, content in session_data.get("fixed", []):

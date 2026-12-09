@@ -622,15 +622,16 @@ def _hms(secs: float) -> str:
     return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
 
 
-def _chunk_times(project: str, sid: str) -> dict[str, tuple[list[tuple[str, float]], float]]:
-    """From the session's events: line time → ([(ASR chunk text, its end in seconds from the
-    line start)], segment duration). Older recordings wrote minutes of speech as one line;
-    this is where the words inside it were actually said."""
-    out: dict = {}
+def _chunk_times(project: str, sid: str) -> list[tuple[float, float, list[tuple[str, float]]]]:
+    """From the session's events, every ASR chunk in order: (its start in seconds of the day,
+    its duration, [(text piece, its end in seconds from the chunk start)]). A transcript line
+    can hold minutes of speech (older recordings; one speaker's run after diarization); this
+    is where the words inside it were actually said."""
+    out: list = []
     path = session_dir(project, sid) / "events.jsonl"
     if not path.exists():
         return out
-    start, cur = None, {}
+    start, cur_t = None, None
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             ev = json.loads(raw)
@@ -643,13 +644,32 @@ def _chunk_times(project: str, sid: str) -> dict[str, tuple[list[tuple[str, floa
                 start = None
         elif ev.get("type") == "transcribe_progress" and start and ev.get("text"):
             t = ev.get("t", 0.0)
-            secs = start.hour * 3600 + start.minute * 60 + start.second + t
-            key = _hms(secs)
-            if cur.get("t") != t:
-                cur = {"t": t}
-                out[key] = ([], ev.get("duration", 0.0))
-            out[key][0].append((ev["text"], ev.get("done", 0.0)))
+            if cur_t != t:
+                cur_t = t
+                out.append((start.hour * 3600 + start.minute * 60 + start.second + t,
+                            ev.get("duration", 0.0), []))
+            out[-1][2].append((ev["text"], ev.get("done", 0.0)))
     return out
+
+
+def _line_points(chunks: list, t0: int, nxt: int | None, n_chars: int) -> tuple[list[tuple[float, float]], float] | None:
+    """(characters into the line, seconds from its start) points and the line's length in seconds,
+    from the ASR chunks that started within the line; None when their text isn't the line's
+    (a line that starts inside a chunk, a transcript edited by hand)."""
+    mine = [c for c in chunks if t0 - 1 < c[0] < (nxt if nxt is not None else float("inf"))]
+    total = sum(len(p) + 1 for c in mine for p, _ in c[2]) - 1
+    if not mine or not 0.8 <= n_chars / max(1, total) <= 1.25:
+        return None
+    scale = n_chars / max(1, total)
+    points, pos = [(0, 0.0)], -1
+    for c_start, _, parts in mine:
+        off = max(0.0, c_start - t0)
+        if pos >= 0:            # the pause before a chunk is not spread over its words
+            points.append(((pos + 1) * scale, max(off, points[-1][1])))
+        for p, done in parts:
+            pos += len(p) + 1
+            points.append((pos * scale, off + done))
+    return points, max(0.0, mine[-1][0] - t0) + mine[-1][1]
 
 
 def split_long_lines(text: str, project: str = "", sid: str = "") -> str:
@@ -661,7 +681,7 @@ def split_long_lines(text: str, project: str = "", sid: str = "") -> str:
     to go but after it."""
     lines = text.splitlines()
     times = [LINE_TIME_RE.match(l) for l in lines]
-    chunks = _chunk_times(project, sid) if project else {}
+    chunks = _chunk_times(project, sid) if project else []
     out = []
     for i, line in enumerate(lines):
         m = SPLIT_LINE_RE.match(line)
@@ -671,18 +691,11 @@ def split_long_lines(text: str, project: str = "", sid: str = "") -> str:
         t0, tag, body = _secs(m.group(1)), m.group(2), m.group(3)
         nxt = next((_secs(x.group(1)) for x in times[i + 1:] if x and x.group(1) > m.group(1)), None)
         # (characters into the body, seconds) points to interpolate between
-        points = [(0, 0.0)]
-        if m.group(1) in chunks:
-            parts, dur = chunks[m.group(1)]
-            total = sum(len(p) + 1 for p, _ in parts) - 1
-            scale = len(body) / max(1, total)
-            pos = -1
-            for p, done in parts:
-                pos += len(p) + 1
-                points.append((pos * scale, done))
-            end = dur
+        found = _line_points(chunks, t0, nxt, len(body))
+        if found:
+            points, end = found
         else:
-            end = (nxt - t0) if nxt is not None else 0
+            points, end = [(0, 0.0)], (nxt - t0) if nxt is not None else 0
         if end < 2 * PIECE_SEC:
             out.append(line)
             continue
