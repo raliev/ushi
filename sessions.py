@@ -927,8 +927,10 @@ def save_manifest(project: str, sid: str, manifest: dict):
     _write_json(session_dir(project, sid) / "manifest.json", manifest)
 
 
-def latest_version(manifest: dict) -> dict | None:
-    done = [v for v in manifest["versions"] if v.get("status") == "done"]
+def latest_version(manifest: dict, lang: str | None = None) -> dict | None:
+    """The newest done version; with lang, the newest in that output language ("" = the speech's own)."""
+    done = [v for v in manifest["versions"] if v.get("status") == "done"
+            and (lang is None or v.get("lang", "") == lang)]
     return done[-1] if done else None
 
 

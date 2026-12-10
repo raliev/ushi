@@ -277,6 +277,7 @@ select.field { padding-right: 26px; appearance: none; background-image: url("dat
 .b-status .check { width: 16px; height: 16px; border-radius: 50%; background: var(--ok); color: #fff; display: grid; place-items: center; }
 .b-status .check svg { width: 10px; height: 10px; stroke: #fff; stroke-width: 2.4; fill: none; }
 .b-status.failed .s1 { color: var(--rec); }
+.beautify-ctl .b-lang { height: 34px; width: auto; max-width: 160px; font-size: 12.5px; }
 .split { display: inline-flex; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 14px color-mix(in srgb, var(--ai-1) 28%, transparent); }
 .beautify-btn {
   position: relative; display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px;

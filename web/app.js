@@ -22,6 +22,7 @@ const st = {
   side: 'shots',
   follow: true,
   docVersion: null,       // selected version number in the Beautified tab
+  docLang: '',            // output language of the open Beautified tab ('' = the speech's own)
   levels: new Array(42).fill(0),
   logs: [],
   claude: true,
@@ -312,6 +313,7 @@ async function selectSession(sid, { quiet = false } = {}) {
   st.sid = sid;
   renderExternal();
   st.docVersion = null;
+  st.docLang = '';
   try {
     st.session = await api('GET', sessUrl());
   } catch (e) { fail(e); return; }
@@ -2032,26 +2034,52 @@ async function openFramePicker(project, sid, then) {
 // ── Beautify ───────────────────────────────────────────────────────────────
 const currentJob = () => (st.project && st.sid) ? st.jobs[key(st.project, st.sid)] : null;
 function versions() { return (st.session && st.session.manifest && st.session.manifest.versions) || []; }
-function latestVersion() { const d = versions().filter(v => v.status === 'done'); return d[d.length - 1] || null; }
+// Each output language is its own line of versions and its own Beautified tab ('' = the speech's language)
+const vLang = v => (v && v.lang) || '';
+function latestVersion(lang) { const d = versions().filter(v => v.status === 'done' && (lang === undefined || vLang(v) === lang)); return d[d.length - 1] || null; }
+// value → native name; the value goes into the prompt ("Write the whole document in Russian")
+const LANGS = [['English', 'English'], ['Chinese', '中文'], ['Spanish', 'Español'], ['Hindi', 'हिन्दी'], ['Arabic', 'العربية'],
+  ['French', 'Français'], ['Portuguese', 'Português'], ['Russian', 'Русский'], ['German', 'Deutsch'], ['Japanese', '日本語']];
+const langName = l => (LANGS.find(x => x[0] === l) || [l, l])[1];
+st.bLang = (() => { try { const l = localStorage.getItem('vr-beautify-lang') || ''; return LANGS.some(x => x[0] === l) ? l : ''; } catch (_) { return ''; } })();
+
+function renderLangTabs() {
+  $$('#mainTabs .tab[data-lang]:not([data-lang=""])').forEach(b => b.remove());
+  const job = currentJob();
+  const langs = [...new Set([...versions().filter(v => v.status === 'done').map(vLang),
+    ...(job && job.status === 'running' ? [vLang(job)] : []), st.docLang].filter(Boolean))];
+  let after = $('#mainTabs .tab[data-tab="beautified"][data-lang=""]');
+  for (const l of langs) {
+    const latest = latestVersion(l);
+    const b = document.createElement('button');
+    b.className = 'tab' + (st.tab === 'beautified' && st.docLang === l ? ' active' : '');
+    b.dataset.tab = 'beautified'; b.dataset.lang = l;
+    b.innerHTML = `Beautified · <span data-no-i18n>${esc(langName(l))}</span> <span class="tab-badge${latest && latest.mode === 'final' ? ' final' : ''}">${latest ? (latest.mode === 'final' ? 'FINAL' : `v${latest.v}`) : ''}</span>`;
+    after.after(b); after = b;
+  }
+  if (st.docLang && !langs.includes(st.docLang)) st.docLang = '';
+}
 function lastAttempt() { const v = versions(); return v[v.length - 1] || null; }
 
 function renderBeautify() {
   const el = $('#beautifyCtl');
+  renderLangTabs();
   if (!st.session) { el.innerHTML = ''; $('#versionBadge').textContent = ''; return; }
   const job = currentJob();
   const latest = latestVersion();
   const last = lastAttempt();
+  const own = latestVersion('');
   const badge = $('#versionBadge');
-  badge.textContent = latest ? (latest.mode === 'final' ? 'FINAL' : `v${latest.v}`) : '';
-  badge.className = 'tab-badge' + (latest && latest.mode === 'final' ? ' final' : '');
+  badge.textContent = own ? (own.mode === 'final' ? 'FINAL' : `v${own.v}`) : '';
+  badge.className = 'tab-badge' + (own && own.mode === 'final' ? ' final' : '');
 
   if (job && job.status === 'running') {
     const lastStep = job.steps[job.steps.length - 1];
-    el.innerHTML = `<div class="b-status" id="bStatus"><span class="s1">Beautifying v${job.v} · ${esc(modeLabel(job.mode))}</span><span class="s2" id="bStep">${esc(lastStep ? lastStep.text : '')}</span></div>
+    el.innerHTML = `<div class="b-status" id="bStatus"><span class="s1">Beautifying v${job.v} · ${esc(modeLabel(job.mode))}${vLang(job) ? ` · <span data-no-i18n>${esc(langName(vLang(job)))}</span>` : ''}</span><span class="s2" id="bStep">${esc(lastStep ? lastStep.text : '')}</span></div>
       <button class="beautify-btn running" disabled><span class="spin-w"></span><span id="bElapsed">${fmtDur(Date.now() / 1000 - job.started)}</span></button>
       <button class="cancel-x" id="bCancel" title="Cancel">${ICON.x}</button>`;
     $('#bCancel').onclick = () => api('DELETE', sessUrl() + '/beautify').catch(fail);
-    $('#bStatus').onclick = () => switchTab('beautified');
+    $('#bStatus').onclick = () => switchTab('beautified', vLang(job));
     return;
   }
   let status = '';
@@ -2060,18 +2088,21 @@ function renderBeautify() {
   } else if (latest) {
     const fin = latest.mode === 'final';
     status = `<div class="b-status" id="bStatus" title="Open the beautified version"><span class="s1"><span class="check">${ICON.check}</span>${fin ? 'Final version ready' : 'Beautification finished'}</span>
-      <span class="s2">${latest.warning ? '⚠ ' : ''}v${latest.v} · ${esc(relTime(latest.finished || latest.created))}${latest.turns ? ` · ${latest.turns} turns` : ''}</span></div>`;
+      <span class="s2">${latest.warning ? '⚠ ' : ''}v${latest.v}${vLang(latest) ? ` · <span data-no-i18n>${esc(langName(vLang(latest)))}</span>` : ''} · ${esc(relTime(latest.finished || latest.created))}${latest.turns ? ` · ${latest.turns} turns` : ''}</span></div>`;
   }
   const canRun = !!(st.ai && st.ai.ready);
-  el.innerHTML = `${status}<div class="split"><button class="beautify-btn" id="bRun" title="${canRun ? esc(st.ai.label) : esc((st.ai && st.ai.problem) || 'AI is not set up') + ' - click to set up'}">${ICON.sparkle}Beautify</button><button class="beautify-btn more" id="bMore" title="More options">${ICON.chev}</button></div>`;
-  $('#bRun').onclick = () => canRun ? runBeautify(latest ? 'update' : 'full') : openAiSetup();
+  const langSel = `<select class="field b-lang" id="bLang" title="Language of the document. Another language gets its own Beautified tab">
+    <option value="">The same language</option>${LANGS.map(([v, n]) => `<option value="${v}" data-no-i18n ${st.bLang === v ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>`;
+  el.innerHTML = `${status}${langSel}<div class="split"><button class="beautify-btn" id="bRun" title="${canRun ? esc(st.ai.label) : esc((st.ai && st.ai.problem) || 'AI is not set up') + ' - click to set up'}">${ICON.sparkle}Beautify</button><button class="beautify-btn more" id="bMore" title="More options">${ICON.chev}</button></div>`;
+  $('#bLang').onchange = e => { st.bLang = e.target.value; try { localStorage.setItem('vr-beautify-lang', st.bLang); } catch (_) { /* */ } };
+  $('#bRun').onclick = () => canRun ? runBeautify(latestVersion(st.bLang) ? 'update' : 'full') : openAiSetup();
   $('#bMore').onclick = e => openBeautifyMenu(e.currentTarget);
-  const bs = $('#bStatus'); if (bs) bs.onclick = () => switchTab('beautified');
+  const bs = $('#bStatus'); if (bs) bs.onclick = () => switchTab('beautified', vLang(latest));
 }
 const modeLabel = m => ({ update: 'update', full: 'full rebuild', final: 'final' }[m] || m);
 
 function openBeautifyMenu(anchor) {
-  const latest = latestVersion();
+  const latest = latestVersion(st.bLang);
   const finished = !isLive();
   const m = $('#beautifyMenu');
   // API engine only: a small model can't be trusted with the whole document (it fills in the style reference)
@@ -2132,9 +2163,11 @@ function offerBeautify(project, sid) {
 
 async function runBeautify(mode) {
   try {
-    const job = await api('POST', sessUrl() + '/beautify', { mode });
+    const job = await api('POST', sessUrl() + '/beautify', { mode, lang: st.bLang });
     st.jobs[key(job.project, job.sid)] = job;
+    st.docLang = vLang(job); st.docVersion = null;
     renderBeautify(); renderDoc(); renderShots();
+    if (st.tab === 'beautified') switchTab('beautified', st.docLang);
   } catch (e) { fail(e); }
 }
 
@@ -2157,6 +2190,7 @@ function onJob(job) {
     if (job.status === 'done') toast(`Beautification finished · v${job.v}${job.mode === 'final' ? ' (final)' : ''}`, 'ok', 6000);
     else if (job.status === 'failed') toast(`Beautify failed: ${job.error || ''}`, 'error', 8000);
     st.docVersion = null;
+    if (st.tab !== 'beautified') st.docLang = vLang(job);
     reloadSession();
     return;
   }
@@ -2170,7 +2204,7 @@ function onJob(job) {
 function renderJobCard() {
   const card = $('#jobCard');
   const job = currentJob();
-  if (!job || job.status !== 'running') { card.classList.add('hidden'); return; }
+  if (!job || job.status !== 'running' || vLang(job) !== st.docLang) { card.classList.add('hidden'); return; }
   card.classList.remove('hidden');
   const steps = job.steps.slice(-9);
   card.innerHTML = `<div class="jc-head"><div style="flex:1"><div class="jc-title">Beautifying v${job.v} · ${esc(modeLabel(job.mode))}</div>
@@ -2186,12 +2220,12 @@ function renderJobCard() {
 function renderDoc() {
   const job = currentJob();
   renderJobCard();
-  const vs = versions().filter(v => v.status === 'done');
+  const vs = versions().filter(v => v.status === 'done' && vLang(v) === st.docLang);
   const tb = $('#docToolbar'), frame = $('#docFrame'), wrap = $('#docFrameWrap'), empty = $('#docEmpty');
   if (!vs.length) {
     tb.innerHTML = '';
     wrap.classList.add('hidden');
-    const running = job && job.status === 'running';
+    const running = job && job.status === 'running' && vLang(job) === st.docLang;
     empty.classList.toggle('hidden', running);
     empty.innerHTML = `<div class="art">${ICON.doc}</div><h3>No beautified version yet</h3>
       <p>Beautify turns the raw transcript and screenshots into a full annotated document: every utterance kept, real speakers identified, callouts compared with what you already know.</p>
@@ -2205,7 +2239,7 @@ function renderDoc() {
   const sel = vs.find(v => v.v === st.docVersion) || vs[vs.length - 1];
   st.docVersion = sel.v;
   // Every run is kept: done ones can be opened, failed / cancelled ones are listed for their log.
-  const all = versions().filter(v => v.status !== 'running');
+  const all = versions().filter(v => v.status !== 'running' && vLang(v) === st.docLang);
   const lastFailed = all.length && all[all.length - 1].status !== 'done' ? all[all.length - 1] : null;
   tb.innerHTML = `
     <label class="ver-label" for="verSel" title="Every Beautify run is kept">History</label>
@@ -2995,14 +3029,15 @@ $('#themeBtn').onclick = () => {
   try { localStorage.setItem('vr-theme', t); } catch (_) { /* */ }
 };
 
-function switchTab(tab) {
+function switchTab(tab, lang) {
   st.tab = tab;
-  $$('#mainTabs .tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  if (tab === 'beautified' && lang !== undefined && lang !== st.docLang) { st.docLang = lang; st.docVersion = null; }
+  $$('#mainTabs .tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab && (tab !== 'beautified' || (b.dataset.lang || '') === st.docLang)));
   ['live', 'beautified', 'summary', 'facts'].forEach(t => $(`#tab-${t}`).classList.toggle('hidden', tab !== t));
   if (tab === 'beautified') renderDoc();
   if (tab === 'summary' || tab === 'facts') renderInsight(tab);
 }
-$$('#mainTabs .tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+$('#mainTabs').onclick = e => { const b = e.target.closest('.tab'); if (b) switchTab(b.dataset.tab, b.dataset.lang); };
 function switchSide(side) {
   st.side = side;
   $$('#sideTabs .tab').forEach(b => b.classList.toggle('active', b.dataset.side === side));

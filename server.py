@@ -830,7 +830,7 @@ class BeautifyJobs:
         j = self.jobs.get((project, sid))
         return bool(j and j["status"] == "running")
 
-    async def start(self, project: str, sid: str, mode: str) -> dict:
+    async def start(self, project: str, sid: str, mode: str, lang: str = "") -> dict:
         key = (project, sid)
         if self.running(project, sid):
             raise HTTPException(409, "Beautify is already running for this session")
@@ -839,8 +839,8 @@ class BeautifyJobs:
         live = recorder.active and recorder.project == project and recorder.sid == sid
         if mode == "final" and live:
             mode = "full"
-        spec = await asyncio.to_thread(beautify.prepare, project, sid, mode, live)
-        job = {"project": project, "sid": sid, "v": spec["v"], "mode": spec["mode"], "status": "running",
+        spec = await asyncio.to_thread(beautify.prepare, project, sid, mode, live, lang)
+        job = {"project": project, "sid": sid, "v": spec["v"], "mode": spec["mode"], "lang": lang, "status": "running",
                "started": time.time(), "steps": [], "chars": 0, "summary": "", "error": "",
                "lines": spec["lines"], "t_last": spec["t_last"], "shots": spec["shot_count"],
                "frames": spec["frame_count"], "log_url": S.file_url(spec["log"]), "spec": spec}
@@ -2807,11 +2807,14 @@ async def beautify_start(project: str, sid: str, data: dict = Body(default={})):
     mode = data.get("mode", "update")
     if mode not in ("update", "full", "final"):
         _err(ValueError("Bad mode"))
+    lang = str(data.get("lang") or "")
+    if lang and lang not in beautify.LANGUAGES:
+        _err(ValueError("Unknown language"))
     ai = llm_api.status(S.load_settings(), bool(claude_cli.claude_binary()))
     if not ai["ready"]:
         _err(RuntimeError(f"Beautify is not set up: {ai['problem']} (Settings → AI)"))
     try:
-        return await jobs.start(project, sid, mode)
+        return await jobs.start(project, sid, mode, lang)
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         _err(e)
 
