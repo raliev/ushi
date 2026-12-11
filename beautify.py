@@ -208,8 +208,22 @@ def _fmt_shots(shots: list[dict], out_dir: Path) -> str:
     return "\n".join(lines)
 
 
-def prepare(project: str, sid: str, mode: str = "update", live: bool = False) -> dict:
-    """Snapshot the transcript, allocate the next version and build the prompt."""
+# Output languages offered next to the Beautify button ("" = the language of the speech)
+LANGUAGES = ["English", "Chinese", "Spanish", "Hindi", "Arabic", "French", "Portuguese", "Russian", "German", "Japanese"]
+
+LANG_BLOCK = """
+## Output language
+Write the WHOLE document in {lang}: title, section titles, speaker roles, callouts, captions and every \
+utterance (translate the speech faithfully, keep its meaning, tone and detail; nothing is summarized). \
+Keep names of people, companies, products and code as they are. This overrides every "language of the \
+speech" above.
+"""
+
+
+def prepare(project: str, sid: str, mode: str = "update", live: bool = False, lang: str = "") -> dict:
+    """Snapshot the transcript, allocate the next version and build the prompt.
+    lang: write the document in this language (one of LANGUAGES); "" = the language of the speech.
+    Each language is its own line of versions: an update extends the latest one in the same language."""
     settings = load_settings()
     psettings = load_project_settings(project)
     src = transcript_path(project, sid)
@@ -219,7 +233,7 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
     sdir = session_dir(project, sid)
     sdir.mkdir(parents=True, exist_ok=True)
     manifest = load_manifest(project, sid)
-    prev = latest_version(manifest)
+    prev = latest_version(manifest, lang)
     if mode == "update" and (not prev or not (sdir / prev["html"]).exists()):
         mode = "full"
 
@@ -391,9 +405,11 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
         callout_rule=callout_rule, v=v, now=datetime.now().strftime("%Y-%m-%d %H:%M"),
         out=out, write_rule=write_rule,
     )
+    if lang:
+        prompt += fill(LANG_BLOCK, lang=lang)
 
     record = {
-        "v": v, "mode": mode, "status": "running", "created": datetime.now().isoformat(timespec="seconds"),
+        "v": v, "mode": mode, "lang": lang, "status": "running", "created": datetime.now().isoformat(timespec="seconds"),
         "html": out.name, "input": snapshot.name, "lines": len(timed), "t_first": t_first, "t_last": t_last,
         "screenshots": [Path(s["path"]).name for s in shots] + [Path(f["path"]).name for f in frames],
         "frames": [{"id": f["id"], "path": f["path"], "time": f["time"], "title": f["title"]} for f in frames],
@@ -408,7 +424,7 @@ def prepare(project: str, sid: str, mode: str = "update", live: bool = False) ->
 
     cwd = Path(context_dir).expanduser() if context_dir and Path(context_dir).expanduser().is_dir() else DATA_ROOT
     return {
-        "project": project, "sid": sid, "v": v, "mode": mode, "out": out, "input": snapshot,
+        "project": project, "sid": sid, "v": v, "mode": mode, "lang": lang, "out": out, "input": snapshot,
         "prompt": prompt, "cwd": cwd, "style": style, "settings": settings,
         "add_dirs": sorted({str(project_dir(project).resolve()), str(ROOT)}
                            | ({str(S.knowledge_dir(folder).resolve())} if kfiles else set())),
@@ -918,13 +934,15 @@ def _copy_to_docs(project: str, sid: str, out: Path, rec: dict, manifest: dict) 
     data: URIs, so it opens anywhere) plus a light "-text.html" copy without the images."""
     docs = project_dir(project) / "docs"
     docs.mkdir(parents=True, exist_ok=True)
-    existing = [x.get("docs_copy") for x in manifest["versions"] if x.get("docs_copy")]
+    lang = rec.get("lang", "")
+    existing = [x.get("docs_copy") for x in manifest["versions"] if x.get("docs_copy") and x.get("lang", "") == lang]
     if existing:
         target = Path(existing[-1])
     else:
         dt = sid_datetime(sid)
         date = dt.strftime("%Y-%m-%d") if dt else sid
-        target = docs / f"{date}-{_slug(rec.get('title', ''))}-annotated-transcript.html"
+        suffix = f"-{lang.lower()}" if lang else ""
+        target = docs / f"{date}-{_slug(rec.get('title', ''))}-annotated-transcript{suffix}.html"
     html = out.read_text(encoding="utf-8")
     target.write_text(_embed_images(html, out.parent, project, sid), encoding="utf-8")
     text_only = re.sub(r'\s*<figure class="shot".*?</figure>', "", html, flags=re.S | re.I)
@@ -1639,9 +1657,12 @@ def run_api(spec: dict, on_progress=None, log: RunLog | None = None) -> dict:
     parts = split_transcript(text)
     by_app = settings.get("api_layout") == "app"     # the model writes only the body
     timed = re.findall(r"(?m)^\[(\d{2}:\d{2}:\d{2})\]", text)
-    lang = speech_lang(text)
+    target = spec.get("lang", "")
+    lang = ("ru" if target == "Russian" else "en") if target else speech_lang(text)
     head = "Create a FULL annotated transcript as one self-contained HTML document.\n" + date_line
-    if lang == "ru":    # small models write the titles and callouts in English otherwise
+    if target:
+        head += fill(LANG_BLOCK, lang=target)
+    elif lang == "ru":    # small models write the titles and callouts in English otherwise
         head += ("The speech is in Russian: write ALL the document's text in Russian (section titles, roles, "
                  "callouts), not in English.\n")
     if len(parts) == 1 and not by_app:
@@ -1724,6 +1745,7 @@ def main():
     ap.add_argument("project")
     ap.add_argument("sid", help="Session id, e.g. 20260928_110051 (or 'latest')")
     ap.add_argument("--mode", choices=["update", "full", "final"], default="full")
+    ap.add_argument("--lang", choices=LANGUAGES, default="", help="Write the document in this language (default: the speech's)")
     ap.add_argument("--model", default=None, help="Claude model alias (default from settings: opus)")
     ap.add_argument("--layout", choices=["model", "app"], default=None,
                     help="API engine: who builds the frame (default from settings)")
@@ -1739,7 +1761,7 @@ def main():
         out = embed_version(args.project, sid, args.embed)
         print(f"{out}  ({out.stat().st_size / 1e6:.1f} MB)")
         return
-    spec = prepare(args.project, sid, args.mode)
+    spec = prepare(args.project, sid, args.mode, lang=args.lang)
     if args.model:
         spec["settings"]["beautify_model"] = args.model
     if args.layout:
